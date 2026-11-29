@@ -3445,18 +3445,7 @@ run_iodiag() {
     fi
     # fallback discovery
     local arch=$(uname -m 2>/dev/null)
-    if command -v iodiag >/dev/null 2>&1; then
-        exec $(command -v iodiag) "$@"
-    elif [ -n "${VB_TOOL_IODIAG_BIN:-}" ] && [ -x "$VB_TOOL_IODIAG_BIN" ]; then
-        exec "$VB_TOOL_IODIAG_BIN" "$@"
-    elif [ -n "$arch" ] && [ -x "/root/iodiag_$arch" ]; then
-        exec "/root/iodiag_$arch" "$@"
-    elif [ -n "$arch" ] && [ -x "$HOME/iodiag_$arch" ]; then
-        exec "$HOME/iodiag_$arch" "$@"
-    elif [ -n "$arch" ] && [ -x "/opt/iodiag_$arch" ]; then
-        exec "/opt/iodiag_$arch" "$@"
-    fi
-    echo "Error: iodiag embedded payload unavailable on this platform ($(uname -m))" >&2
+    echo "Error: iodiag embedded payload unavailable on $(uname -m)" >&2
     return 1
 }
 
@@ -3548,18 +3537,7 @@ run_netdiag() {
         exec "$bin" "$@"
     fi
     local arch=$(uname -m 2>/dev/null)
-    if command -v netdiag >/dev/null 2>&1; then
-        exec $(command -v netdiag) "$@"
-    elif [ -n "${VB_TOOL_NETDIAG_BIN:-}" ] && [ -x "$VB_TOOL_NETDIAG_BIN" ]; then
-        exec "$VB_TOOL_NETDIAG_BIN" "$@"
-    elif [ -n "$arch" ] && [ -x "/root/netdiag_$arch" ]; then
-        exec "/root/netdiag_$arch" "$@"
-    elif [ -n "$arch" ] && [ -x "$HOME/netdiag_$arch" ]; then
-        exec "$HOME/netdiag_$arch" "$@"
-    elif [ -n "$arch" ] && [ -x "/opt/netdiag_$arch" ]; then
-        exec "/opt/netdiag_$arch" "$@"
-    fi
-    echo "Error: netdiag embedded payload unavailable on this platform ($(uname -m))" >&2
+    echo "Error: netdiag embedded payload unavailable on $(uname -m)" >&2
     echo "  (supported: x86_64, aarch64)" >&2
     return 1
 }
