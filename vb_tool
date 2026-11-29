@@ -3456,8 +3456,7 @@ run_iodiag() {
     elif [ -n "$arch" ] && [ -x "/opt/iodiag_$arch" ]; then
         exec "/opt/iodiag_$arch" "$@"
     fi
-    echo "Error: iodiag binary not found (embedded payload unavailable + no external binary)" >&2
-    echo "  searched: embedded($(uname -m)), PATH, \$VB_TOOL_IODIAG_BIN, /root/iodiag_$arch, \$HOME/iodiag_$arch, /opt/iodiag_$arch" >&2
+    echo "Error: iodiag embedded payload unavailable on this platform ($(uname -m))" >&2
     return 1
 }
 
@@ -3560,8 +3559,8 @@ run_netdiag() {
     elif [ -n "$arch" ] && [ -x "/opt/netdiag_$arch" ]; then
         exec "/opt/netdiag_$arch" "$@"
     fi
-    echo "Error: netdiag binary not found (embedded payload unavailable + no external binary)" >&2
-    echo "  searched: embedded($(uname -m)), PATH, \$VB_TOOL_NETDIAG_BIN, /root/netdiag_$arch, \$HOME/netdiag_$arch, /opt/netdiag_$arch" >&2
+    echo "Error: netdiag embedded payload unavailable on this platform ($(uname -m))" >&2
+    echo "  (supported: x86_64, aarch64)" >&2
     return 1
 }
 
