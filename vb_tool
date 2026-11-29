@@ -3363,12 +3363,12 @@ _embed_extract() {   # $1=tag(IODX86/IODARM/NDX86/NDARM) $2=dest_name -> echoes 
     mkdir -p "$dest_dir" 2>/dev/null || return 1
     if ! sed -n "/^#@@${tag}-START@@/,/^#@@${tag}-END@@/p" "$0" \
             | sed -e '1d;$d' -e '/^#@@/d' -e 's/^#I //' \
-            | base64 -d 2>/dev/null | gzip -dc > "$dest.new" 2>/dev/null; then
+            | base64 -d 2>/dev/null | gzip -dc > "$dest.new.$$" 2>/dev/null; then
         rm -f "$dest.new"; return 1
     fi
-    if [ -s "$dest.new" ] && [ "$want_md5" = "$(md5sum "$dest.new" 2>/dev/null | awk '{print $1}')" ]; then
-        chmod 755 "$dest.new" 2>/dev/null
-        mv -f "$dest.new" "$dest" 2>/dev/null
+    if [ -s "$dest.new.$$" ] && [ "$want_md5" = "$(md5sum "$dest.new.$$" 2>/dev/null | awk '{print $1}')" ]; then
+        chmod 755 "$dest.new.$$" 2>/dev/null
+        mv -f "$dest.new.$$" "$dest" 2>/dev/null || { rm -f "$dest.new"; return 1; }
         echo "$dest"; return 0
     fi
     rm -f "$dest.new"; return 1
@@ -46829,6 +46829,7 @@ fi
             exit 1
         fi
         run_iodiag "${@:2}"
+        exit $?
         ;;
     netdiag)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
@@ -46841,6 +46842,7 @@ fi
             exit 1
         fi
         run_netdiag "${@:2}"
+        exit $?
         ;;
     tidwatch)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
