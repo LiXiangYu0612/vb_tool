@@ -3341,7 +3341,8 @@ tidwatch_help() {
     echo "  Output columns: state / wchan / vcsw / ivcsw / cpu=N (last ran on) / cpu%=X.X (single-core)"
     echo "                  + per-sample io rates from /proc/<tid>/io: r=MB/s Nrd/s w=MB/s"
     echo "    summary adds IO block: read/write MB + MB/s + reads/s,"
-    echo "    est. wait per read = total D time / read-call count (auto, no manual /proc sampling)"
+    echo "    real IO wait from delay accounting (/proc/<tid>/delay, kernel-truth);"
+    echo "    falls back to est. wait per read = D time / read calls when delayacct is off"
     echo "  Notes:"
     echo "    every line is also appended to the output file; live output goes to stdout"
     echo "    MUST run as root: sudo vb_tool tidwatch ... (kernel stack access)"
@@ -3607,6 +3608,11 @@ run_tidwatch() {
     local have_io="" io_hinted=0
     local io_rb0="" io_wb0="" io_sr0="" io_sw0=""
     local io_rb1="" io_wb1="" io_sr1="" io_sw1=""
+    # ★delay accounting 真值通道: /proc/<tid>/delay 的 blkio 行(次数 纳秒累计),
+    #   内核 io_schedule 逐笔记的真实块 IO 等待; 老内核(3.10)默认不开
+    #   (需 delayacct 启动参数), 全 0 时摘要降级 est 并标注
+    local have_delay="" delay_hinted=0
+    local dly_c0=0 dly_t0=0 dly_c1=0 dly_t1=0
     # tick 频率: 不同架构可能非 100(ia64/部分 arm 为 1000), 从 getconf 取
     local _tw_clk; _tw_clk=$(getconf CLK_TCK 2>/dev/null); case "$_tw_clk" in ''|*[!0-9]*) _tw_clk=100;; esac
 
@@ -3628,21 +3634,31 @@ run_tidwatch() {
         if [ "$_tw_cpu_n" -gt 0 ]; then
             awk "BEGIN{printf \"  avg cpu%%: %.1f (single-core scale)\\n\", $_tw_cpu_sum/$_tw_cpu_n}"
         fi
-        # ---- IO 吞吐/单次读等待(首末差分, 2026-12-01) ----
+        # ---- IO 吞吐 + 真实 IO 等待(delay acct 真值优先)/单次读等待 est 兜底 ----
         if [ "$have_io" = "1" ]; then
             awk -v r0="${io_rb0:-0}" -v r1="${io_rb1:-0}" -v w0="${io_wb0:-0}" -v w1="${io_wb1:-0}" \
                 -v s0="${io_sr0:-0}" -v s1="${io_sr1:-0}" -v c0="${io_sw0:-0}" -v c1="${io_sw1:-0}" \
-                -v dn="${ST_N[D]:-0}" -v i="$interval" -v n="$total" -v tid="$tid" 'BEGIN{
+                -v dn="${ST_N[D]:-0}" -v i="$interval" -v n="$total" -v tid="$tid" \
+                -v hd="${have_delay:-0}" -v bc0="${dly_c0:-0}" -v bc1="${dly_c1:-0}" \
+                -v bt0="${dly_t0:-0}" -v bt1="${dly_t1:-0}" 'BEGIN{
                 win=n*i; if(win<=0)win=1;
                 dr=r1-r0; dw=w1-w0; dsr=s1-s0; dsw=c1-c0;
                 if(dr<0)dr=0; if(dw<0)dw=0; if(dsr<0)dsr=0; if(dsw<0)dsw=0;
                 printf "  IO (/proc/%s/io, %ds window):\n", tid, win;
                 printf "    read : %9.1f MB total, %7.2f MB/s, %5d reads/s\n", dr/1048576, dr/1048576/win, dsr/win;
                 printf "    write: %9.1f MB total, %7.2f MB/s, %5d writes/s\n", dw/1048576, dw/1048576/win, dsw/win;
-                if(dsr>0 && dn>0){
+                real=0;
+                if(hd==1){
+                    dc=bc1-bc0; dt=(bt1-bt0)/1e9;
+                    if(dc<0)dc=0; if(dt<0)dt=0;
+                    if(dc>0){
+                        printf "    real IO wait: %.2fs total, avg %.2f ms/wait (%d block-IO waits, delay acct)\n", dt, dt*1000/dc, dc;
+                        real=1;
+                    }
+                }
+                if(!real && dsr>0 && dn>0){
                     dsec=dn*i;
-                    printf "    est. wait per read: %.2f ms  (D time %.1fs / %d read calls)\n", dsec*1000/dsr, dsec, dsr;
-                    printf "    (syscr = all read() calls incl. page-cache hits)\n";
+                    printf "    est. wait per read: %.2f ms  (D time %.1fs / %d read calls; delayacct off or no block-IO waits)\n", dsec*1000/dsr, dsec, dsr;
                 }
             }'
         fi
@@ -3703,6 +3719,17 @@ run_tidwatch() {
         elif [ "$io_hinted" = "0" ]; then
             echo "---- /proc/$tid/io unreadable (io accounting off?) -- no io rates in summary" | tee -a "$outfile"
             io_hinted=1
+        fi
+        # ★delay accounting 采样: blkio 行 = (等待次数, 累计纳秒), 真值非 est
+        if [ -r "/proc/$tid/delay" ]; then
+            local dline
+            dline=$(awk '/^blkio/{print $2, $3; exit}' "/proc/$tid/delay" 2>/dev/null)
+            if [ -n "$dline" ]; then
+                if [ -z "$have_delay" ]; then read -r dly_c0 dly_t0 <<< "$dline"; have_delay=1; fi
+                read -r dly_c1 dly_t1 <<< "$dline"
+            fi
+        elif [ "$delay_hinted" = "0" ]; then
+            delay_hinted=1   # 内核无 /proc/pid/delay(极老/精简配置), 静默降级 est
         fi
         wc=$(cat "/proc/$tid/wchan" 2>/dev/null)
         comm=$(cat "/proc/$tid/comm" 2>/dev/null)
