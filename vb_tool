@@ -8628,7 +8628,31 @@ run_asp() {
         asp_help
         exit 1
     fi
-    
+
+    # Normalize pasted values (Windows CR / IME NBSP) and validate BEFORE any
+    # psql or header output. An invalid -b/-e used to fall through: `date`
+    # printed "invalid date", the variable went empty, and the command still
+    # printed the table header followed by empty results.
+    begin_time="${begin_time//$'\xc2\xa0'/ }"
+    end_time="${end_time//$'\xc2\xa0'/ }"
+    begin_time="${begin_time#"${begin_time%%[![:space:]]*}"}"
+    begin_time="${begin_time%"${begin_time##*[![:space:]]}"}"
+    end_time="${end_time#"${end_time%%[![:space:]]*}"}"
+    end_time="${end_time%"${end_time##*[![:space:]]}"}"
+    local asp_b asp_e
+    if ! asp_b=$(date -d "$begin_time" +%s 2>/dev/null); then
+        echo "Error: invalid start time '$begin_time' (expected 'YYYY-MM-DD HH:MM:SS')" >&2
+        exit 1
+    fi
+    if ! asp_e=$(date -d "$end_time" +%s 2>/dev/null); then
+        echo "Error: invalid end time '$end_time' (expected 'YYYY-MM-DD HH:MM:SS')" >&2
+        exit 1
+    fi
+    if (( asp_e <= asp_b )); then
+        echo "Error: end time must be later than start time ('$begin_time' >= '$end_time')" >&2
+        exit 1
+    fi
+
     case "$query_type" in
         cnt)
             run_asp_cnt_query "$begin_time" "$end_time"
@@ -9537,7 +9561,6 @@ ORDER BY bs.sampleid, bs.blocked_count DESC;
 EOF
 	else 
 	psql -d postgres -P footer=off <<EOF
-\echo '==================================='
 \echo '=================================='
 \echo ' active session history waitchain '
 \echo '=================================='
@@ -11123,6 +11146,13 @@ run_collect_log(){
 		collect_log_help
         exit 1
     fi
+    # Normalize pasted values (Windows CR / IME NBSP) before parsing.
+    begin_time="${begin_time//$'\xc2\xa0'/ }"
+    end_time="${end_time//$'\xc2\xa0'/ }"
+    begin_time="${begin_time#"${begin_time%%[![:space:]]*}"}"
+    begin_time="${begin_time%"${begin_time##*[![:space:]]}"}"
+    end_time="${end_time#"${end_time%%[![:space:]]*}"}"
+    end_time="${end_time%"${end_time##*[![:space:]]}"}"
     # Normalize time format and validate chronological order
     begin_time=$(date -d "$begin_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid start time format"; exit 1; }
     end_time=$(date -d "$end_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid end time format"; exit 1; }
