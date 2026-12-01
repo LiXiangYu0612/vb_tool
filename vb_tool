@@ -3339,6 +3339,9 @@ tidwatch_help() {
     echo "    -d: stop after N seconds (default 60)"
     echo "    -o: output file (default /tmp/tidwatch_<TID>_<timestamp>.log)"
     echo "  Output columns: state / wchan / vcsw / ivcsw / cpu=N (last ran on) / cpu%=X.X (single-core)"
+    echo "                  + per-sample io rates from /proc/<tid>/io: r=MB/s Nrd/s w=MB/s"
+    echo "    summary adds IO block: read/write MB + MB/s + reads/s,"
+    echo "    est. wait per read = total D time / read-call count (auto, no manual /proc sampling)"
     echo "  Notes:"
     echo "    every line is also appended to the output file; live output goes to stdout"
     echo "    MUST run as root: sudo vb_tool tidwatch ... (kernel stack access)"
@@ -3599,6 +3602,11 @@ run_tidwatch() {
     local frozen_total=0 active_total=0
     local comm_all dur_start=$SECONDS
     local _tw_prev_ticks="" _tw_prev_ns="" _tw_cpu_sum=0 _tw_cpu_n=0
+    # ★IO 计数自动采集(2026-12-01): /proc/<tid>/io 四字段逐拍记录,
+    #   摘要首末差分算吞吐; 单次读等待 = D 总时长 ÷ Δsyscr (自动闭环免手工补采)
+    local have_io="" io_hinted=0
+    local io_rb0="" io_wb0="" io_sr0="" io_sw0=""
+    local io_rb1="" io_wb1="" io_sr1="" io_sw1=""
     # tick 频率: 不同架构可能非 100(ia64/部分 arm 为 1000), 从 getconf 取
     local _tw_clk; _tw_clk=$(getconf CLK_TCK 2>/dev/null); case "$_tw_clk" in ''|*[!0-9]*) _tw_clk=100;; esac
 
@@ -3619,6 +3627,24 @@ run_tidwatch() {
         fi
         if [ "$_tw_cpu_n" -gt 0 ]; then
             awk "BEGIN{printf \"  avg cpu%%: %.1f (single-core scale)\\n\", $_tw_cpu_sum/$_tw_cpu_n}"
+        fi
+        # ---- IO 吞吐/单次读等待(首末差分, 2026-12-01) ----
+        if [ "$have_io" = "1" ]; then
+            awk -v r0="${io_rb0:-0}" -v r1="${io_rb1:-0}" -v w0="${io_wb0:-0}" -v w1="${io_wb1:-0}" \
+                -v s0="${io_sr0:-0}" -v s1="${io_sr1:-0}" -v c0="${io_sw0:-0}" -v c1="${io_sw1:-0}" \
+                -v dn="${ST_N[D]:-0}" -v i="$interval" -v n="$total" -v tid="$tid" 'BEGIN{
+                win=n*i; if(win<=0)win=1;
+                dr=r1-r0; dw=w1-w0; dsr=s1-s0; dsw=c1-c0;
+                if(dr<0)dr=0; if(dw<0)dw=0; if(dsr<0)dsr=0; if(dsw<0)dsw=0;
+                printf "  IO (/proc/%s/io, %ds window):\n", tid, win;
+                printf "    read : %9.1f MB total, %7.2f MB/s, %5d reads/s\n", dr/1048576, dr/1048576/win, dsr/win;
+                printf "    write: %9.1f MB total, %7.2f MB/s, %5d writes/s\n", dw/1048576, dw/1048576/win, dsw/win;
+                if(dsr>0 && dn>0){
+                    dsec=dn*i;
+                    printf "    est. wait per read: %.2f ms  (D time %.1fs / %d read calls)\n", dsec*1000/dsr, dsec, dsr;
+                    printf "    (syscr = all read() calls incl. page-cache hits)\n";
+                }
+            }'
         fi
         echo "  D samples: active(vcsw moving)=$active_total frozen(vcsw still)=$frozen_total"
         [ "$d_run_max" -gt 0 ] && echo "  longest consecutive D run: ${d_run_max}s (start $d_run_max_start, frozen=$d_run_max_frozen)"
@@ -3651,11 +3677,33 @@ run_tidwatch() {
             echo "$(date +'%F %T.%N' | cut -c1-21) TID-GONE"
             gone=1; break
         fi
-        local ts st wc vc nv comm stack key
+        local ts st wc vc nv comm stack key p_rb p_wb p_sr p_sw
         ts=$(date +'%F %T.%N' | cut -c1-21)
         st=$(awk '/^State:/{print $2" "$3}' "/proc/$tid/status" 2>/dev/null)
         vc=$(awk '/^voluntary_ctxt_switches/{print $2}' "/proc/$tid/status" 2>/dev/null)
         nv=$(awk '/^nonvoluntary_ctxt_switches/{print $2}' "/proc/$tid/status" 2>/dev/null)
+        # ★/proc/<tid>/io: read_bytes/write_bytes/syscr/syscw 逐拍采集(root 下必然可读);
+        #   读不到提示一次, io 统计整体降级, 不影响状态判定
+        local rb wb sr sw io_col="" io_line
+        io_line=$(cat "/proc/$tid/io" 2>/dev/null)
+        if [ -n "$io_line" ]; then
+            read -r rb wb sr sw <<< "$(awk -F': +' '/^read_bytes/{a=$2}/^write_bytes/{b=$2}/^syscr/{c=$2}/^syscw/{d=$2}END{print a,b,c,d}' <<< "$io_line")"
+            if [ -n "$rb" ]; then
+                if [ -z "$have_io" ]; then io_rb0=$rb; io_wb0=$wb; io_sr0=$sr; io_sw0=$sw; have_io=1; fi
+                io_rb1=$rb; io_wb1=$wb; io_sr1=$sr; io_sw1=$sw
+                if [ -n "$p_rb" ]; then
+                    io_col=$(awk -v r1="$rb" -v r0="$p_rb" -v s1="$sr" -v s0="$p_sr" \
+                        -v w1="$wb" -v w0="$p_wb" -v i="$interval" 'BEGIN{
+                        dr=r1-r0; dw=w1-w0; ds=s1-s0;
+                        if(dr<0)dr=0; if(dw<0)dw=0; if(ds<0)ds=0;
+                        printf " r=%.1fMB/s %drd/s w=%.1fMB/s", dr/i/1048576, ds/i, dw/i/1048576}')
+                fi
+                p_rb=$rb; p_wb=$wb; p_sr=$sr; p_sw=$sw
+            fi
+        elif [ "$io_hinted" = "0" ]; then
+            echo "---- /proc/$tid/io unreadable (io accounting off?) -- no io rates in summary" | tee -a "$outfile"
+            io_hinted=1
+        fi
         wc=$(cat "/proc/$tid/wchan" 2>/dev/null)
         comm=$(cat "/proc/$tid/comm" 2>/dev/null)
         # ★stat: comm 可含空格/括号, 以最后一个 ')' 截断; 其后字段号 = 原字段号-2
@@ -3724,15 +3772,15 @@ run_tidwatch() {
         fi
         if [ "$key" = "$prev_key" ]; then
             same=$((same+1))
-            echo "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct [same x$same]"
+            echo "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col} [same x$same]"
         else
             prev_key=$key; same=0
-            echo "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct"
+            echo "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col}"
             if [ -n "$stack" ]; then
                 { echo "---- stack:"; printf '%s\n' "$stack"; } | tee -a "$outfile"
             fi
         fi
-        [ -n "$outfile" ] && printf '%s\n' "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct" >> "$outfile"
+        [ -n "$outfile" ] && printf '%s\n' "$ts $comm state=$st wchan=${wc:-?} vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col}" >> "$outfile"
 
         [ "$duration" -gt 0 ] && [ "$SECONDS" -ge "$((dur_start + duration))" ] && break
         sleep "$interval"
