@@ -28621,6 +28621,68 @@ _vtop_vbcpu() { # $1 = postmaster pid -> summed ticks | ""
         }'
 }
 
+# ★vbcpu% cgroup cap suffix (user 2026-12-02): "27.9(50)" = the instance's
+# cgroup chain allows 50% of the machine's CPUs. Reads the SAME sources as
+# the awr collector's db_cgroup block (mode detection + mountinfo controller
+# map + colon-strip path extraction) -- see _awr_collect. The EFFECTIVE cap is
+# the MINIMUM quota along the ancestor chain (root -> leaf): a child cgroup
+# can never exceed its parent, and the leaf file alone can read "max" while a
+# parent slice still caps the tree. Prints:
+#   ""   unknown (no cgroup info / unreadable / nproc failed) -> no suffix
+#   100  verified unlimited (v2 "max" / v1 quota -1 everywhere, or >= machine)
+#   NN   quota as integer percent of total machine CPUs
+_vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
+    local pid="$1" rel mp cores cur d q p v vals
+    [ -n "$pid" ] && [ -r "/proc/$pid/cgroup" ] || return 0
+    cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)
+    case "$cores" in ''|*[!0-9]*|0) return 0 ;; esac
+    vals=""
+    if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
+        rel=$(awk -F: '$1=="0"{sub(/^[^:]*:[^:]*:/,""); print; exit}' "/proc/$pid/cgroup")
+        [ -n "$rel" ] || rel="/"
+        cur=$rel
+        while :; do
+            d="/sys/fs/cgroup$cur/cpu.max"
+            if [ -r "$d" ]; then
+                read -r q p < "$d" 2>/dev/null
+                if [ "$q" != "max" ] && [ "${q:-0}" -gt 0 ] 2>/dev/null && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+                    v=$(awk -v q="$q" -v p="$p" -v c="$cores" 'BEGIN{printf "%.4f", q/p*100/c}')
+                    vals="$vals $v"
+                fi
+            fi
+            [ "$cur" = "/" ] && break
+            cur="${cur%/*}"; [ -z "$cur" ] && cur="/"
+        done
+    else
+        # v1: cpu mountpoint from mountinfo super-options (cpu,cpuacct co-mount
+        # included); rel path via two-colon strip (paths may contain ':').
+        mp=$(awk '
+            { s=$0; i=index(s," - cgroup "); if (!i) next; pre=substr(s,1,i-1); opts=substr(s,i+11);
+              n=split(pre,P," "); mp=P[5]; m=split(opts,O,",");
+              for (j=1;j<=m;j++) if (O[j]=="cpu") { print mp; exit } }' /proc/self/mountinfo)
+        [ -n "$mp" ] || return 0
+        rel=$(awk -F: 'index(","$2",", ",cpu,"){sub(/^[^:]*:[^:]*:/,""); print; exit}' "/proc/$pid/cgroup")
+        [ -n "$rel" ] || rel="/"
+        cur=$rel
+        while :; do
+            d="$mp$cur"
+            if [ -r "$d/cpu.cfs_quota_us" ] && [ -r "$d/cpu.cfs_period_us" ]; then
+                q=$(cat "$d/cpu.cfs_quota_us" 2>/dev/null); p=$(cat "$d/cpu.cfs_period_us" 2>/dev/null)
+                if [ "${q:-0}" -gt 0 ] 2>/dev/null && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+                    v=$(awk -v q="$q" -v p="$p" -v c="$cores" 'BEGIN{printf "%.4f", q/p*100/c}')
+                    vals="$vals $v"
+                fi
+            fi
+            [ "$cur" = "/" ] && break
+            cur="${cur%/*}"; [ -z "$cur" ] && cur="/"
+        done
+    fi
+    [ -n "$vals" ] || { echo 100; return 0; }
+    # effective = min along the chain; >= 100 means quota at or above machine -> unlimited
+    awk -v v="$vals" 'BEGIN{m=1e9; n=split(v,a," "); for(i=1;i<=n;i++) if(a[i]+0<m) m=a[i]+0;
+        if (m>=100) print 100; else printf "%.0f", m}'
+}
+
 # TCP socket states on the port the DB listens on (PGPORT), kernel view.
 # Deliberately the SAME source, SAME state set and SAME fixed order as the awr
 # collector's db_tcp_states, so vtop and the awr report can be read side by
@@ -32906,7 +32968,9 @@ order by s.sz desc;"
             continue
         fi
         t1=$(date +%s%3N); d1=$(_vtop_dsample); c1=$(_vtop_cpustat); n1=$(_vtop_net)
-        v1=$(_vtop_vbcpu "$(_vtop_vbcpu_pid)")
+        _vbpid=$(_vtop_vbcpu_pid)
+        v1=$(_vtop_vbcpu "$_vbpid")
+        a_vbcap=$(_vtop_vbcg_cap "$_vbpid")
         dt=$(( t1 - t0 )); [ "$dt" -le 0 ] && dt=1
         # ★空样本 = 没有基线, 整块 '-' 不做差分 (2026-11-26, 与磁盘路径同规矩):
         # _vtop_cpustat 同为 `timeout 3 awk` 无 END 收尾, 被杀时输出空串——空串按 0
@@ -32939,6 +33003,9 @@ order by s.sz desc;"
             a_vbcpu="-"
         else
             a_vbcpu=$(awk -v a="$v0" -v b="$v1" -v ms="$dt" -v c="$clk" 'BEGIN{s=ms/1000; v=(b-a)*100/(s*c); if(v<0)v=0; printf "%.1f", v}')
+            # cgroup cap suffix: "27.9(50)" = chain allows 50% of machine CPUs
+            # (verified-unlimited prints 100; unreadable prints nothing)
+            [ -n "${a_vbcap:-}" ] && a_vbcpu="$a_vbcpu($a_vbcap)"
         fi
         read -r a_fmax a_fmin a_favg <<< "$(_vtop_cpufreq)"
         read -r t_lis t_est t_sr t_ss t_f1 t_f2 t_tw t_cw t_la t_cl t_oth <<< "$(_vtop_sockstat)"
