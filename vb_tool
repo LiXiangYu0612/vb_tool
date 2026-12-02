@@ -28632,9 +28632,11 @@ _vtop_vbcpu() { # $1 = postmaster pid -> summed ticks | ""
 #   100  verified unlimited (v2 "max" / v1 quota -1 everywhere, or >= machine)
 #   NN   quota as integer percent of total machine CPUs
 _vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
-    local pid="$1" rel mp cores cur d q p v vals
+    local pid="$1" rel mp cores cur d q p v vals allow ac
     [ -n "$pid" ] && [ -r "/proc/$pid/cgroup" ] || return 0
-    cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)
+    # denominator = ONLINE machine CPUs (/proc/cpuinfo); nproc would inherit
+    # the invoking shell's own affinity and understate an expanded machine
+    cores=$(grep -c ^processor /proc/cpuinfo 2>/dev/null)
     case "$cores" in ''|*[!0-9]*|0) return 0 ;; esac
     vals=""
     if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
@@ -28655,7 +28657,9 @@ _vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
         done
     else
         # v1: cpu mountpoint from mountinfo super-options (cpu,cpuacct co-mount
-        # included); rel path via two-colon strip (paths may contain ':').
+        # included; MOUNT POINT IS FIELD 5 -- copying awr's $5, a first draft
+        # here took field 2 = parent id and read nothing); rel path via
+        # two-colon strip (paths may contain ':').
         mp=$(awk '
             { s=$0; i=index(s," - cgroup "); if (!i) next; pre=substr(s,1,i-1); opts=substr(s,i+11);
               n=split(pre,P," "); mp=P[5]; m=split(opts,O,",");
@@ -28677,8 +28681,18 @@ _vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
             cur="${cur%/*}"; [ -z "$cur" ] && cur="/"
         done
     fi
+    # cpuset/affinity truth: the scheduler enforces Cpus_allowed_list (covers
+    # cgroup cpuset AND taskset). The classic trap this closes: CPUs expanded
+    # but the instance's cgroup cpuset still pins the old set -- quota reads
+    # unlimited (100) while the instance can only use the old cores.
+    allow=$(awk '/^Cpus_allowed_list:/{print $2; exit}' "/proc/$pid/status" 2>/dev/null)
+    if [ -n "$allow" ]; then
+        ac=$(printf '%s' "$allow" | awk -F, 'BEGIN{n=0} {for(i=1;i<=NF;i++){if($i ~ /-/)
+            {split($i,r,"-"); n+=r[2]-r[1]+1} else n+=1}} END{print n}')
+        case "$ac" in ''|*[!0-9]*|0) ;; *) [ "$ac" -lt "$cores" ] && vals="$vals $(awk -v a="$ac" -v c="$cores" 'BEGIN{printf "%.4f", a*100/c}')" ;; esac
+    fi
     [ -n "$vals" ] || { echo 100; return 0; }
-    # effective = min along the chain; >= 100 means quota at or above machine -> unlimited
+    # effective = min(quota chain, affinity); >= 100 means at/above machine
     awk -v v="$vals" 'BEGIN{m=1e9; n=split(v,a," "); for(i=1;i<=n;i++) if(a[i]+0<m) m=a[i]+0;
         if (m>=100) print 100; else printf "%.0f", m}'
 }
