@@ -3352,18 +3352,15 @@ tidwatch_help() {
 
 
 # ========== iodiag/netdiag: 双架构内嵌载荷(x86_64+aarch64) ==========
-# 剥离符号后的静态二进制 gzip+b64 编码, 运行时按 uname -m 选对应块,
-# 首跑解压到 ~/.vb_tool/.cache/<tag> (md5 校验+755), 之后缓存直用;
+# 剥离符号后的静态二进制 gzip+b64 编码, 运行时按 uname -m 选对应块;
+# 每次调用解压到 /tmp 一次性目录(mktemp -d 700, md5 校验+755),
+# 命令退出(含 Ctrl-C)即整目录删除, 不在 HOME 留缓存(用户令 2026-12-02);
 # 载荷损坏或非双架构平台(ppc64le 等)直接报错(无回退发现链)。
-_embed_extract() {   # $1=tag(IODX86/IODARM/NDX86/NDARM) $2=dest_name -> echoes path
-    local tag="$1" dest_name="$2"
-    local dest_dir="${VB_TOOL_HOME:-$HOME/.vb_tool}/.cache"
+_embed_extract() {   # $1=tag(IODX86/IODARM/NDX86/NDARM) $2=dest_dir $3=dest_name -> echoes path
+    local tag="$1" dest_dir="$2" dest_name="$3"
     local dest="$dest_dir/$dest_name"
     local want_md5
     want_md5=$(sed -n "/^#@@${tag}-MD5@@/{s/^#@@${tag}-MD5@@ //p;q}" "$0")
-    if [ -x "$dest" ] && [ "$want_md5" = "$(md5sum "$dest" 2>/dev/null | awk '{print $1}')" ]; then
-        echo "$dest"; return 0
-    fi
     mkdir -p "$dest_dir" 2>/dev/null || return 1
     if ! sed -n "/^#@@${tag}-START@@/,/^#@@${tag}-END@@/p" "$0" \
             | sed -e '1d;$d' -e '/^#@@/d' -e 's/^#I //' \
@@ -3376,6 +3373,40 @@ _embed_extract() {   # $1=tag(IODX86/IODARM/NDX86/NDARM) $2=dest_name -> echoes 
         echo "$dest"; return 0
     fi
     rm -f "$dest.new.$$"; return 1
+}
+
+# 内嵌命令统一执行器: /tmp 一次性解压 -> 前台执行 -> 退出即清理
+# (含 INT/TERM/HUP/EXIT 五路兜底); 同时顺手清掉旧版留在
+# ~/.vb_tool/.cache 的历史缓存(若存在)。
+_embed_run() {   # $1=tag_prefix(IOD/ND) $2=name(iodiag_x86_64/...) rest=args
+    local pfx="$1" name="$2"; shift 2
+    local suf dir bin rc
+    suf=$(_embed_arch_suffix)
+    if [ -z "$suf" ]; then
+        echo "Error: $name embedded payload unavailable on $(uname -m 2>/dev/null)" >&2
+        echo "  (supported: x86_64, aarch64)" >&2
+        return 1
+    fi
+    dir=$(mktemp -d /tmp/.vb_tool_embed.XXXXXX 2>/dev/null)
+    if [ -z "$dir" ]; then
+        echo "Error: cannot create temp dir under /tmp (read-only?)" >&2
+        return 1
+    fi
+    if ! bin=$(_embed_extract "$pfx$suf" "$dir" "$name"); then
+        rm -rf "$dir"
+        echo "Error: $name embedded payload corrupt or unavailable" >&2
+        return 1
+    fi
+    # Ctrl-C/信号/正常退出三路都清; 前台等待期间 bash 收到 SIGINT 会等
+    # 子进程(载荷自身处理 SIGINT 出终报)结束后才跑 trap, 清理不抢先
+    trap 'rm -rf "$dir"' INT TERM HUP EXIT
+    "$bin" "$@"
+    rc=$?
+    rm -rf "$dir"
+    trap - INT TERM HUP EXIT
+    # 旧版 home 缓存残留清理(尽力而为, 不出声)
+    rm -rf "${VB_TOOL_HOME:-$HOME/.vb_tool}/.cache" 2>/dev/null
+    return $rc
 }
 
 _embed_arch_suffix() {
@@ -3446,15 +3477,7 @@ run_iodiag() {
         echo "       (analyze/compare do not need root)" >&2
         return 1
     fi
-    local suf bin
-    suf=$(_embed_arch_suffix)
-    if [ -n "$suf" ] && bin=$(_embed_extract "IOD$suf" "iodiag_$(uname -m)"); then
-        exec "$bin" "$@"
-    fi
-    # fallback discovery
-    local arch=$(uname -m 2>/dev/null)
-    echo "Error: iodiag embedded payload unavailable on $(uname -m)" >&2
-    return 1
+    _embed_run IOD "iodiag_$(uname -m)" "$@"
 }
 
 netdiag_help() {
@@ -3549,15 +3572,7 @@ run_netdiag() {
         echo "       (offline analysis of pcap/tcpdump text does not need root)" >&2
         return 1
     fi
-    local suf bin
-    suf=$(_embed_arch_suffix)
-    if [ -n "$suf" ] && bin=$(_embed_extract "ND$suf" "netdiag_$(uname -m)"); then
-        exec "$bin" "$@"
-    fi
-    local arch=$(uname -m 2>/dev/null)
-    echo "Error: netdiag embedded payload unavailable on $(uname -m)" >&2
-    echo "  (supported: x86_64, aarch64)" >&2
-    return 1
+    _embed_run ND "netdiag_$(uname -m)" "$@"
 }
 
 run_tidwatch() {
