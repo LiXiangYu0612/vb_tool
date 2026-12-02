@@ -28634,9 +28634,22 @@ _vtop_vbcpu() { # $1 = postmaster pid -> summed ticks | ""
 _vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
     local pid="$1" rel mp cores cur d q p v vals allow ac
     [ -n "$pid" ] && [ -r "/proc/$pid/cgroup" ] || return 0
-    # denominator = ONLINE machine CPUs (/proc/cpuinfo); nproc would inherit
-    # the invoking shell's own affinity and understate an expanded machine
-    cores=$(grep -c ^processor /proc/cpuinfo 2>/dev/null)
+    # denominator = ONLINE machine CPUs. Sources, in order: the kernel's own
+    # online list (range format, also the numerator's intersection set), then
+    # /proc/cpuinfo as fallback. nproc is NOT used: it inherits the invoking
+    # shell's affinity and understates an expanded/restricted machine.
+    # What deliberately does NOT enter the cap: cpu.shares/cpu.weight (soft
+    # priority, a shares-limited cgroup can still burst to every CPU) and
+    # hypervisor-side caps (invisible from inside the guest).
+    local online=""
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null | tr -d ' ')
+    if [ -n "$online" ]; then
+        cores=$(printf '%s' "$online" | awk -F, 'BEGIN{n=0}{for(i=1;i<=NF;i++){if($i~/-/)
+            {split($i,r,"-"); n+=r[2]-r[1]+1} else n+=1}} END{print n}')
+    else
+        online=""
+        cores=$(grep -c ^processor /proc/cpuinfo 2>/dev/null)
+    fi
     case "$cores" in ''|*[!0-9]*|0) return 0 ;; esac
     vals=""
     if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
@@ -28687,8 +28700,22 @@ _vtop_vbcg_cap() { # $1 = postmaster pid -> "" | 100 | NN
     # unlimited (100) while the instance can only use the old cores.
     allow=$(awk '/^Cpus_allowed_list:/{print $2; exit}' "/proc/$pid/status" 2>/dev/null)
     if [ -n "$allow" ]; then
-        ac=$(printf '%s' "$allow" | awk -F, 'BEGIN{n=0} {for(i=1;i<=NF;i++){if($i ~ /-/)
-            {split($i,r,"-"); n+=r[2]-r[1]+1} else n+=1}} END{print n}')
+        # |allowed INTERSECT online|: the raw mask may contain OFFLINE CPUs
+        # (kept in cgroup/task masks, excluded by the scheduler at pick time)
+        # -- counting them would over-report on "N cores, some offline".
+        if [ -n "$online" ]; then
+            ac=$(printf 'allow=%s
+online=%s
+' "$allow" "$online" | awk -F= '
+                /^allow=/{n=split($2,A,","); for(i=1;i<=n;i++){if(A[i]~/-/){split(A[i],r,"-");
+                    for(k=r[1];k<=r[2];k++) ok[k]=1} else ok[A[i]+0]=1}}
+                /^online=/{n=split($2,B,","); for(i=1;i<=n;i++){if(B[i]~/-/){
+                    split(B[i],r,"-"); for(k=r[1];k<=r[2];k++) if(ok[k]) c++} else if(ok[B[i]+0]) c++}}
+                END{print c+0}')
+        else
+            ac=$(printf '%s' "$allow" | awk -F, 'BEGIN{n=0}{for(i=1;i<=NF;i++){if($i~/-/)
+                {split($i,r,"-"); n+=r[2]-r[1]+1} else n+=1}} END{print n}')
+        fi
         case "$ac" in ''|*[!0-9]*|0) ;; *) [ "$ac" -lt "$cores" ] && vals="$vals $(awk -v a="$ac" -v c="$cores" 'BEGIN{printf "%.4f", a*100/c}')" ;; esac
     fi
     [ -n "$vals" ] || { echo 100; return 0; }
