@@ -8314,8 +8314,8 @@ def parse_slow_sql(start_n, blocks):
     for i in range(start_n, len(blocks), 2):
         timestamp = parse_datetime(blocks[i])
         log_block = blocks[i + 1]
-        if "duration:" in log_block and ("execute " in log_block or "bind " in log_block):
-            query_content = re.split(r'execute |duration:|unique id|statement:|bind ', log_block, flags=re.IGNORECASE)
+        if ("duration:" in log_block or "执行时间:" in log_block) and ("execute " in log_block or "bind " in log_block or "语句：" in log_block or "语句:" in log_block):
+            query_content = re.split(r'execute |duration:|unique id|statement:|bind |执行时间:|唯一id|语句：|语句:|绑定 ', log_block, flags=re.IGNORECASE)
             content0 = query_content[0].split()
             IP, database, user = content0[0], content0[1], content0[2]  # Capture the user here
             match = re.search(pattern, IP)
@@ -12399,38 +12399,47 @@ def print_sql_text(db_name, user_name, sql_raw, params, line_schema=None):
     sys.exit(0)
 
 uid_esc          = re.escape(unique_id)
-duration_val_re  = re.compile(r'duration:\s+([\d.]+)\s+ms',  re.IGNORECASE)
-queryid_re       = re.compile(r'\bqueryid\s+(\d+)',           re.IGNORECASE)
+# ★中文 locale 支持(2026-12-04 204 实测): lc_messages=zh_CN.UTF-8 时
+# 全字段翻译: duration→执行时间, queryid→查询id, unique id→唯一id,
+# execute <unnamed>:→语句：, LOG→日志:。所有正则加中文变体。
+_ZH = r'(?:duration:|执行时间:?)'        # duration 字段
+_ZH_Q = r'(?:queryid:?\s+|查询id:?\s+)'  # queryid 字段
+_ZH_U = r'(?:unique\s+id|唯一id)'       # unique id 字段
+_ZH_E = r'(?:bind|execute|绑定|语句)'   # execute/bind → 语句
+_ZH_S = r'(?:statement:|语句：)'        # statement: → 语句：
+_ZH_L = r'(?:LOG|INFO|日志)'           # LOG: → 日志:
+duration_val_re  = re.compile(r'(?:duration:|执行时间:?)\s*([\d.]+)\s*ms',  re.IGNORECASE)
+queryid_re       = re.compile(r'(?:\bqueryid\s+|查询id:?\s+)(\d+)',           re.IGNORECASE)
 
 format1_re = re.compile(
-    r'\bunique\s+id\s+' + uid_esc +
-    r'\s+(?:bind|execute)\s+\S+:\s*(.+)$',
+    r'(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s+(?:bind|execute|绑定|语句)\s*\S*:?\s*(.+)$',
     re.IGNORECASE
 )
 format2_re = re.compile(
-    r'(?:LOG|INFO):\s+(?:execute|bind)\s+\S+\s+unique\s+id\s+' + uid_esc +
-    r'\s*:\s*(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:execute|bind|绑定|语句)\s*\S*\s*(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*:?\s*(.+)$',
     re.IGNORECASE
 )
 format3_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:\s+([\d.]+)\s+ms'
-    r'(?:\s+queryid\s+(\d+))?'
-    r'.*?\bunique\s+id\s+' + uid_esc +
-    r'\s+execute\s+\S+:\s*(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:duration:|执行时间:?)\s*([\d.]+)\s*ms'
+    r'(?:\s*(?:queryid:?|查询id:?)\s+(\d+))?'
+    r'.*?(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*(?:execute|绑定|语句)\s*\S*:?\s*(.+)$',
     re.IGNORECASE
 )
 inline_statement_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:\s+([\d.]+)\s+ms'
-    r'(?:\s+queryid\s+(\d+))?'
-    r'.*?\bunique\s+id\s+' + uid_esc +
-    r'\s+statement:\s+(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:duration:|执行时间:?)\s*([\d.]+)\s*ms'
+    r'(?:\s*(?:queryid:?|查询id:?)\s+(\d+))?'
+    r'.*?(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*(?:statement:|语句：)\s*(.+)$',
     re.IGNORECASE
 )
 duration_only_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:.*?\bunique\s+id\s+' + uid_esc + r'\s*$',
+    r'(?:LOG|INFO|日志):?\s*(?:duration:|执行时间:?).*?(?:unique\s+id|唯一id)\s+' + uid_esc + r'\s*$',
     re.IGNORECASE
 )
-statement_re = re.compile(r'(?:LOG|INFO):\s+statement:\s+(.+)$', re.IGNORECASE)
+statement_re = re.compile(r'(?:LOG|INFO|日志):?\s*(?:statement:|语句：)\s*(.+)$', re.IGNORECASE)
 detail_re    = re.compile(r'DETAIL:\s+parameters:\s+(.+)$',       re.IGNORECASE)
 
 _READ_LOG_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2GB guard, same as analyze v2
@@ -13016,7 +13025,7 @@ _ADAPTIVE_LEVEL_TOKENS = frozenset({
     'DETAIL', 'STATEMENT', 'HINT', 'CONTEXT', 'INFO', 'NOTICE', 'DEBUG',
 })
 
-EXECUTE_PATTERN = re.compile(r'(?:execute|bind)\s+(?:<[^>]*>|\S+)\s*:|duration:|unique id|statement:', re.IGNORECASE)
+EXECUTE_PATTERN = re.compile(r'(?:execute|bind|绑定|语句)\s*(?:<[^>]*>|\S+)?\s*:|duration:|执行时间:|unique id|唯一id|statement:|语句：', re.IGNORECASE)
 # 新增预编译正则表达式
 SPLIT_PATTERN = re.compile(r'\s+')
 PARAMETERS_PATTERN = re.compile(r'parameters:\s+')
@@ -16501,7 +16510,7 @@ def convert_csv_to_standard_format(content, log_prefix=None):
         
         # 检查message字段是否包含duration信息（慢查询日志）
         # CSV格式中，慢查询的message字段格式: "duration: 1234.567 ms queryid xxx unique id yyy execute <unnamed>: SELECT..."
-        if 'duration:' in message.lower() and ('execute' in message.lower() or 'bind' in message.lower()):
+        if ('duration:' in message.lower() or '执行时间:' in message) and ('execute' in message.lower() or 'bind' in message.lower() or '语句：' in message or '语句:' in message or '绑定' in message):
             # 这是慢查询日志，需要转换为标准格式
             # 标准格式: {timestamp} {prefix_fields} execute <unnamed>: duration: xxx ms unique id yyy SQL...
             
@@ -16514,7 +16523,7 @@ def convert_csv_to_standard_format(content, log_prefix=None):
                 
                 # 从rest_content中提取unique id和execute部分
                 # 格式: "queryid xxx unique id yyy execute <name>: SQL"
-                unique_id_match = re.search(r'unique\s+id\s+(\S+)\s+(?:execute|bind)\s+(<[^>]*>|\S+):\s*(.*)', rest_content, re.IGNORECASE | re.DOTALL)
+                unique_id_match = re.search(r'(?:unique\s+id|唯一id)\s+(\S+)\s+(?:execute|bind|绑定|语句)\s*(<[^>]*>|\S+)?\s*:?\s*(.*)', rest_content, re.IGNORECASE | re.DOTALL)
                 if unique_id_match:
                     unique_id = unique_id_match.group(1)
                     execute_name = unique_id_match.group(2)
@@ -25234,7 +25243,7 @@ def parse_all_events(start_n, blocks, total_list, deadlock_list, lock_event_list
         return related
 
     def _extract_sql_text_from_block(block, allow_deadlock=True):
-        m = re.search(r'(?:(?:execute|bind)\s+(?:<[^>]*>|\S+)\s*:\s*|statement:\s*)(.+)', block, re.IGNORECASE | re.DOTALL)
+        m = re.search(r'(?:(?:execute|bind|绑定|语句)\s*(?:<[^>]*>|\S+)?\s*:?\s*|statement:\s*|语句：\s*)(.+)', block, re.IGNORECASE | re.DOTALL)
         if m:
             sql = m.group(1).strip()
             sql = re.split(r'\n\s*(?:DETAIL\s*:\s*)?parameters\s*:', sql, flags=re.IGNORECASE)[0]
@@ -25290,7 +25299,7 @@ def parse_all_events(start_n, blocks, total_list, deadlock_list, lock_event_list
                 continue
 
         # 快速分类：只使用廉价的字符串判断
-        is_slow_sql = "duration:" in log_block and ("execute" in log_block or "statement:" in log_block or "bind" in log_block)
+        is_slow_sql = ("duration:" in log_block or "执行时间:" in log_block) and ("execute" in log_block or "statement:" in log_block or "bind" in log_block or "语句：" in log_block or "语句:" in log_block or "绑定" in log_block)
         has_lock_event = 'still waiting' in log_block or 'acquired' in log_block
         has_deadlock = 'detected deadlock' in log_block
 
@@ -27619,38 +27628,47 @@ def print_result(db_name, user_name, sql_raw, params, duration_ms, queryid=''):
     sys.exit(0)
 
 uid_esc          = re.escape(unique_id)
-duration_val_re  = re.compile(r'duration:\s+([\d.]+)\s+ms',  re.IGNORECASE)
-queryid_re       = re.compile(r'\bqueryid\s+(\d+)',           re.IGNORECASE)
+# ★中文 locale 支持(2026-12-04 204 实测): lc_messages=zh_CN.UTF-8 时
+# 全字段翻译: duration→执行时间, queryid→查询id, unique id→唯一id,
+# execute <unnamed>:→语句：, LOG→日志:。所有正则加中文变体。
+_ZH = r'(?:duration:|执行时间:?)'        # duration 字段
+_ZH_Q = r'(?:queryid:?\s+|查询id:?\s+)'  # queryid 字段
+_ZH_U = r'(?:unique\s+id|唯一id)'       # unique id 字段
+_ZH_E = r'(?:bind|execute|绑定|语句)'   # execute/bind → 语句
+_ZH_S = r'(?:statement:|语句：)'        # statement: → 语句：
+_ZH_L = r'(?:LOG|INFO|日志)'           # LOG: → 日志:
+duration_val_re  = re.compile(r'(?:duration:|执行时间:?)\s*([\d.]+)\s*ms',  re.IGNORECASE)
+queryid_re       = re.compile(r'(?:\bqueryid\s+|查询id:?\s+)(\d+)',           re.IGNORECASE)
 
 format1_re = re.compile(
-    r'\bunique\s+id\s+' + uid_esc +
-    r'\s+(?:bind|execute)\s+\S+:\s*(.+)$',
+    r'(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s+(?:bind|execute|绑定|语句)\s*\S*:?\s*(.+)$',
     re.IGNORECASE
 )
 format2_re = re.compile(
-    r'(?:LOG|INFO):\s+(?:execute|bind)\s+\S+\s+unique\s+id\s+' + uid_esc +
-    r'\s*:\s*(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:execute|bind|绑定|语句)\s*\S*\s*(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*:?\s*(.+)$',
     re.IGNORECASE
 )
 format3_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:\s+([\d.]+)\s+ms'
-    r'(?:\s+queryid\s+(\d+))?'
-    r'.*?\bunique\s+id\s+' + uid_esc +
-    r'\s+execute\s+\S+:\s*(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:duration:|执行时间:?)\s*([\d.]+)\s*ms'
+    r'(?:\s*(?:queryid:?|查询id:?)\s+(\d+))?'
+    r'.*?(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*(?:execute|绑定|语句)\s*\S*:?\s*(.+)$',
     re.IGNORECASE
 )
 inline_statement_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:\s+([\d.]+)\s+ms'
-    r'(?:\s+queryid\s+(\d+))?'
-    r'.*?\bunique\s+id\s+' + uid_esc +
-    r'\s+statement:\s+(.+)$',
+    r'(?:LOG|INFO|日志):?\s+(?:duration:|执行时间:?)\s*([\d.]+)\s*ms'
+    r'(?:\s*(?:queryid:?|查询id:?)\s+(\d+))?'
+    r'.*?(?:unique\s+id|唯一id)\s+' + uid_esc +
+    r'\s*(?:statement:|语句：)\s*(.+)$',
     re.IGNORECASE
 )
 duration_only_re = re.compile(
-    r'(?:LOG|INFO):\s+duration:.*?\bunique\s+id\s+' + uid_esc + r'\s*$',
+    r'(?:LOG|INFO|日志):?\s*(?:duration:|执行时间:?).*?(?:unique\s+id|唯一id)\s+' + uid_esc + r'\s*$',
     re.IGNORECASE
 )
-statement_re = re.compile(r'(?:LOG|INFO):\s+statement:\s+(.+)$', re.IGNORECASE)
+statement_re = re.compile(r'(?:LOG|INFO|日志):?\s*(?:statement:|语句：)\s*(.+)$', re.IGNORECASE)
 detail_re    = re.compile(r'DETAIL:\s+parameters:\s+(.+)$',       re.IGNORECASE)
 
 _READ_LOG_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2GB guard, same as analyze v2
