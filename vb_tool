@@ -27665,8 +27665,8 @@ _vtop_lsn_gap() { # $1 - $2 in 16MB WAL segments (xloghc states its lags in segm
     # 还把 lag_cbm_seg 变成空单元格、让 health 静默丢掉 cbm 这一条判据。
     # 源头 = pg_cbm_tracked_location() 用 %08X/%08X 格式化, 高 32 位为 0 时给出
     # "00000000/XXXXXXXX", 老的 '^0+' 会连斜杠前的 8 个 0 一起吃掉 ⇒ 剩 "/XXXXXXXX"
-    # (小实例/新实例, 追踪位点不足 4GB 就会命中)。SQL 侧的归一化已同步修好 (改成
-    # '^0+([0-9A-F])' 保留一位), 这里再兜一层: 无论上游给什么, 本函数只输出数字或 '-'。
+    # (小实例/新实例, 追踪位点不足 4GB 就会命中)。SQL 侧的归一化 2026-12-10 起与 xloghc 同式
+    # (按段 regexp_substr+ltrim, 高位全零保留一个 '0'; 见两处 XLOG 查询的说明), 这里再兜一层: 无论上游给什么, 本函数只输出数字或 '-'。
     if [ -z "$ha" ] || [ -z "$la" ] || [ -z "$hb" ] || [ -z "$lb" ]; then printf '%s' '-'; return 0; fi
     case "$ha$la$hb$lb" in *[!0-9A-Fa-f]*) printf '%s' '-'; return 0;; esac
     d=$(( (16#$ha) * 4294967296 + 16#$la - (16#$hb) * 4294967296 - 16#$lb ))
@@ -27728,7 +27728,10 @@ _vtop_screen_xlog() { # XLOG page -- `vb_tool xloghc`'s two sections, rendered i
              lpad(to_hex((select redo_lsn from pg_control_checkpoint())&4294967295),8,'0'))),
        upper(concat(to_hex((select checkpoint_lsn from pg_control_checkpoint())>>32),'/',
              lpad(to_hex((select checkpoint_lsn from pg_control_checkpoint())&4294967295),8,'0'))),
-       regexp_replace(pg_cbm_tracked_location()::text,'^0+([0-9A-F])','\1'),
+       -- ★cbm tracked LSN: xloghc's per-segment formula (cbmtrackedlsn in the
+       -- xloghc DO block) -- the same expression as the main-screen XLOG row,
+       -- where the full rationale lives. No backslash, no capture group.
+       COALESCE(nullif(ltrim(regexp_substr(pg_cbm_tracked_location(), '[^/]+', 1, 1), '0'), ''), '0') || '/' || regexp_substr(pg_cbm_tracked_location(), '[^/]+', 1, 2),
        (select min(restart_lsn)::text from pg_replication_slots),
        case when pg_is_in_recovery()
             then (select min(receiver_replay_location)::text from pg_stat_get_wal_receiver())
@@ -29819,7 +29822,21 @@ where a.pid <> pg_backend_pid();
 select (select case pg_is_in_recovery() when 'f' then pg_current_xlog_location() else (select receiver_received_location from pg_stat_get_wal_receiver()) end)::text,
        upper(concat(to_hex((select redo_lsn from pg_control_checkpoint())>>32),'/',lpad(to_hex((select redo_lsn from pg_control_checkpoint())&4294967295),8,'0'))),
        (select upper(concat(coalesce(nullif(ltrim(substr(n,9,8),'0'),''),'0'),'/',right(substr(n,17,8),2),'000000')) from (select pg_ls_dir n from pg_ls_dir('pg_xlog') where pg_ls_dir not like '%backup%' and pg_ls_dir not like '%archive_s%' and pg_ls_dir ~ '^[0-9A-F]{24}$' order by 1 limit 1) t),
-       regexp_replace(pg_cbm_tracked_location()::text,'^0+([0-9A-F])','\1'),
+       -- ★cbm_tracked_lsn: xloghc's per-segment formula (cbmtrackedlsn in the
+       -- xloghc DO block). The XLOG sub-screen query carries the SAME
+       -- expression -- the two vtop sites and xloghc stay one formula.
+       -- Field report 2026-12-09 (G100 V2.2 B19): the former
+       -- regexp_replace(x, '^0+([0-9A-F])', backslash-1) rendered
+       -- 00003D7B/B05A0E30 as 1D7B/B05A0E30 while pg_cbm_tracked_location()
+       -- returned the former. That form's meaning rides on a backslash escape
+       -- inside a string literal plus a capture-group backreference: with
+       -- standard_conforming_strings=off the server reads the replacement as
+       -- chr(1) and the output is chr(1)||'D7B/B05A0E30' (measured 2026-12-10
+       -- on G100 2.2.10 and 3.0.9; the reporting engine was not available, so
+       -- its own trigger is unconfirmed). This form depends on neither:
+       -- 00003D7B/B05A0E30 -> 3D7B/B05A0E30 and a zero high word -> 0/xxxxxxxx
+       -- on 2.2.10 (MSSQL-compat db) and 3.0.9 (A-compat db), scs on and off.
+       COALESCE(nullif(ltrim(regexp_substr(pg_cbm_tracked_location(), '[^/]+', 1, 1), '0'), ''), '0') || '/' || regexp_substr(pg_cbm_tracked_location(), '[^/]+', 1, 2),
        -- ★total 侧同样只数 24 位十六进制段名 (2026-11-17 三轮复核): 00000002.history
        --   这类时间线文件会混进来, 且每条被按 16MB 计费 (total_size 虚高)。
        (select count(*) from pg_ls_dir('pg_xlog') where pg_ls_dir not like '%backup%' and pg_ls_dir not like '%archive_s%' and pg_ls_dir ~ '^[0-9A-F]{24}$'),
