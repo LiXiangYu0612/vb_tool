@@ -12074,20 +12074,25 @@ def get_log_line_prefix():
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
-        '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)?', False),
-        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),
+        # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
+        # (VastBase 日志实际不带时区词; 时间格式见 elog.cpp setup_formatted_log_time)
+        '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
+        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
         '%u': (r'(\S+)',          True),
         '%d': (r'(\S+)',          True),
         '%p': (r'(\d+|\[\d+\])', True),
         '%h': (r'\S+',            False),
         '%r': (r'\S+',            False),
         '%l': (r'\d+',            False),
-        '%s': (r'\S+',            False),
+        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),   # 会话启动时间, 同 %t 形态
         '%c': (r'\S+',            False),
         '%x': (r'\S+',            False),
         '%v': (r'\S+',            False),
         '%n': (r'\S+',            False),
         '%i': (r'\S*',            False),
+        '%a': (r'\S+(?: \S+)*?',    False),   # 应用名可含空格: 按词懒惰展开
+        '%S': (r'\S+',            False),
+        '%T': (r'\S*',            False),   # trace id, 可为空
         '%e': (r'\S+',            False),
         '%q': (r'',               False),
         '%%': (r'%',              False),
@@ -12115,7 +12120,11 @@ def parse_log_line_prefix(prefix):
         ''.join(regex_parts) +
         r'(?:\s+\d+)?'
         r'\s*(?:\[\w+\])?\s*'
-        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL)'
+        # 级别名在中文 locale 下经 _() 翻译 (elog.cpp send_message_to_server_log); 词表取自产品
+        # 自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+        # -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
+        r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)'
         r':\s+'
     )
     compiled = re.compile(full_pattern)
@@ -12126,12 +12135,8 @@ def parse_log_line_prefix(prefix):
         elif ph == '%d' and db_idx   is None: db_idx   = idx
         elif ph == '%p' and pid_idx  is None: pid_idx  = idx
 
-    if user_idx is None:
-        print(f"ERROR: log_line_prefix '{prefix}' missing %u", file=sys.stderr)
-        sys.exit(1)
-    if db_idx is None:
-        print(f"ERROR: log_line_prefix '{prefix}' missing %d", file=sys.stderr)
-        sys.exit(1)
+    # 前缀里没有 %u / %d 是合法设置 (如标准值 '%m %c %d %p %a %x %n %e ' 不带 %u):
+    # 对应字段取不到就是 unknown, 不在这里退出。
 
     return compiled, user_idx, db_idx, pid_idx
 
@@ -12143,8 +12148,8 @@ def extract_meta(line):
     if not m:
         return 'unknown', 'unknown', None
     g = m.groups()
-    db   = g[db_idx   - 1] if db_idx   <= len(g) else 'unknown'
-    user = g[user_idx - 1] if user_idx <= len(g) else 'unknown'
+    db   = g[db_idx   - 1] if (db_idx   and db_idx   <= len(g)) else 'unknown'
+    user = g[user_idx - 1] if (user_idx and user_idx <= len(g)) else 'unknown'
     pid  = g[pid_idx  - 1].strip('[]') if (pid_idx and pid_idx <= len(g)) else None
     return db, user, pid
 
@@ -24512,20 +24517,25 @@ def get_log_line_prefix():
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
-        '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)?', False),
-        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),
+        # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
+        # (VastBase 日志实际不带时区词; 时间格式见 elog.cpp setup_formatted_log_time)
+        '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
+        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
         '%u': (r'(\S+)',          True),
         '%d': (r'(\S+)',          True),
         '%p': (r'(\d+|\[\d+\])', True),
         '%h': (r'\S+',            False),
         '%r': (r'\S+',            False),
         '%l': (r'\d+',            False),
-        '%s': (r'\S+',            False),
+        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),   # 会话启动时间, 同 %t 形态
         '%c': (r'\S+',            False),
         '%x': (r'\S+',            False),
         '%v': (r'\S+',            False),
         '%n': (r'\S+',            False),
         '%i': (r'\S*',            False),
+        '%a': (r'\S+(?: \S+)*?',    False),   # 应用名可含空格: 按词懒惰展开
+        '%S': (r'\S+',            False),
+        '%T': (r'\S*',            False),   # trace id, 可为空
         '%e': (r'\S+',            False),
         '%q': (r'',               False),
         '%%': (r'%',              False),
@@ -24553,7 +24563,11 @@ def parse_log_line_prefix(prefix):
         ''.join(regex_parts) +
         r'(?:\s+\d+)?'
         r'\s*(?:\[\w+\])?\s*'
-        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL)'
+        # 级别名在中文 locale 下经 _() 翻译 (elog.cpp send_message_to_server_log); 词表取自产品
+        # 自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+        # -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
+        r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)'
         r':\s+'
     )
     compiled = re.compile(full_pattern)
@@ -24564,12 +24578,8 @@ def parse_log_line_prefix(prefix):
         elif ph == '%d' and db_idx   is None: db_idx   = idx
         elif ph == '%p' and pid_idx  is None: pid_idx  = idx
 
-    if user_idx is None:
-        print(f"ERROR: log_line_prefix '{prefix}' missing %u", file=sys.stderr)
-        sys.exit(1)
-    if db_idx is None:
-        print(f"ERROR: log_line_prefix '{prefix}' missing %d", file=sys.stderr)
-        sys.exit(1)
+    # 前缀里没有 %u / %d 是合法设置 (如标准值 '%m %c %d %p %a %x %n %e ' 不带 %u):
+    # 对应字段取不到就是 unknown, 不在这里退出。
 
     return compiled, user_idx, db_idx, pid_idx
 
@@ -24581,8 +24591,8 @@ def extract_meta(line):
     if not m:
         return 'unknown', 'unknown', None
     g = m.groups()
-    db   = g[db_idx   - 1] if db_idx   <= len(g) else 'unknown'
-    user = g[user_idx - 1] if user_idx <= len(g) else 'unknown'
+    db   = g[db_idx   - 1] if (db_idx   and db_idx   <= len(g)) else 'unknown'
+    user = g[user_idx - 1] if (user_idx and user_idx <= len(g)) else 'unknown'
     pid  = g[pid_idx  - 1].strip('[]') if (pid_idx and pid_idx <= len(g)) else None
     return db, user, pid
 
