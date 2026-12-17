@@ -12072,16 +12072,28 @@ def get_log_line_prefix():
     print("ERROR: Cannot determine log_line_prefix", file=sys.stderr)
     sys.exit(1)
 
-# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译,
-# 词表取自产品自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
-# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译。
+# 词表: 产品自带翻译文件 postgres-9.2.mo (实测) LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息, PANIC 未翻译; 源码树 zh_CN.po 把 PANIC 译作
+# "系统崩溃", 两种写法都认。
 _LEVEL_TAGS = (r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
-               r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)')
+               r'|日志|错误|警告|致命错误|系统崩溃|调试|信息|注意|详细信息)')
+
+_IP_TOKEN_RE = re.compile(r'(?:\d{1,3}\.){3}\d{1,3}(?:\(\d+\)|:\d+)?$')
+_SESS_TOKEN_RE = re.compile(r'[0-9A-Fa-f]+\.\d+$')
+
+def _ident_like(v):
+    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口)、
+    localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了 (elog.cpp log_line_prefix)。"""
+    if v == '[unknown]':
+        return True
+    return not (v.startswith('[') or v == 'localhost' or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
 
 # 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
-# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。
-_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.*?'
-                             r'(?:\s+\d+)?\s*(?:\[\w+\])?\s*' + _LEVEL_TAGS + r':\s+')
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。前缀部分限长、尾部的空白只
+# 吞一次: 原写法两个 \s* 夹着可选组, 遇到长空白串会三次方回溯 (400 个空格 0.3 秒, 翻倍涨 8 倍)。
+_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.{0,1000}?'
+                             r'\s*(?:\d+\s+)?(?:\[\w+\]\s+)?' + _LEVEL_TAGS + r':\s+')
 
 class _LogHeader(object):
     """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
@@ -12090,16 +12102,31 @@ class _LogHeader(object):
         self._variants = variants            # [(正则, user_idx, db_idx, pid_idx), ...] 按尝试顺序
 
     def match(self, line):
+        """各形态依次试, 第一个"库名/用户名像标识符"的命中胜出。
+        自定义前缀里 %a 这类能多吞 token 的部分, 会把另一种形态的行"错着对上"(库名取成 [0]、IP 之类),
+        这时让后面能严格对上的官方形态赢; 当前前缀取到的值正常时仍然是它优先。"""
+        first = None
         for compiled, user_idx, db_idx, pid_idx in self._variants:
             m = compiled.match(line)
-            if m:
-                return m, user_idx, db_idx, pid_idx
-        return None
+            if not m:
+                continue
+            hit = (m, user_idx, db_idx, pid_idx)
+            if first is None:
+                first = hit
+            if not db_idx and not user_idx:
+                return hit                      # 兜底行头, 或这个前缀本来就不带库名用户名
+            if ((not db_idx or _ident_like(m.group(db_idx))) and
+                    (not user_idx or _ident_like(m.group(user_idx)))):
+                return hit
+        if first is None:
+            return None
+        return first[0], None, None, None       # 有命中但库名/用户名都不像标识符: 只当行头, 字段记 unknown
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
         # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
-        # (VastBase 日志实际不带时区词; 时间格式见 elog.cpp setup_formatted_log_time)
+        # (实测日志的时间戳不带时区词; 源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time,
+        # 所以仍按可选处理)
         '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
         '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
         '%u': (r'(\S+)',          True),
@@ -12165,8 +12192,10 @@ log_line_prefix = get_log_line_prefix()
 # '%m %r %d %u [%x] [%p]'、(3) 标准配置值 '%m %c %d %p %a %x %n %e ' (日志是改前缀之前写的, 或来自
 # 配置不同的另一节点); (4) 都对不上时只按兜底行头认, 取不到的字段记 unknown —— 不把后面的日志整段
 # 当成上一条语句的续行。
-_known = [log_line_prefix] + [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
-                                if p.strip() != log_line_prefix.strip()]
+# get_log_line_prefix() 在 psql 超时时返回 None: 没有当前前缀就只按官方形态和兜底行头认。
+_known = ([log_line_prefix] if log_line_prefix else []) + \
+    [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
+     if p.strip() != (log_line_prefix or '').strip()]
 header_re = _LogHeader([parse_log_line_prefix(p) for p in _known]
                        + [(_GENERIC_HEADER, None, None, None)])
 
@@ -24543,16 +24572,28 @@ def get_log_line_prefix():
     print("ERROR: Cannot determine log_line_prefix", file=sys.stderr)
     sys.exit(1)
 
-# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译,
-# 词表取自产品自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
-# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译。
+# 词表: 产品自带翻译文件 postgres-9.2.mo (实测) LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息, PANIC 未翻译; 源码树 zh_CN.po 把 PANIC 译作
+# "系统崩溃", 两种写法都认。
 _LEVEL_TAGS = (r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
-               r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)')
+               r'|日志|错误|警告|致命错误|系统崩溃|调试|信息|注意|详细信息)')
+
+_IP_TOKEN_RE = re.compile(r'(?:\d{1,3}\.){3}\d{1,3}(?:\(\d+\)|:\d+)?$')
+_SESS_TOKEN_RE = re.compile(r'[0-9A-Fa-f]+\.\d+$')
+
+def _ident_like(v):
+    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口)、
+    localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了 (elog.cpp log_line_prefix)。"""
+    if v == '[unknown]':
+        return True
+    return not (v.startswith('[') or v == 'localhost' or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
 
 # 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
-# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。
-_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.*?'
-                             r'(?:\s+\d+)?\s*(?:\[\w+\])?\s*' + _LEVEL_TAGS + r':\s+')
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。前缀部分限长、尾部的空白只
+# 吞一次: 原写法两个 \s* 夹着可选组, 遇到长空白串会三次方回溯 (400 个空格 0.3 秒, 翻倍涨 8 倍)。
+_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.{0,1000}?'
+                             r'\s*(?:\d+\s+)?(?:\[\w+\]\s+)?' + _LEVEL_TAGS + r':\s+')
 
 class _LogHeader(object):
     """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
@@ -24561,16 +24602,31 @@ class _LogHeader(object):
         self._variants = variants            # [(正则, user_idx, db_idx, pid_idx), ...] 按尝试顺序
 
     def match(self, line):
+        """各形态依次试, 第一个"库名/用户名像标识符"的命中胜出。
+        自定义前缀里 %a 这类能多吞 token 的部分, 会把另一种形态的行"错着对上"(库名取成 [0]、IP 之类),
+        这时让后面能严格对上的官方形态赢; 当前前缀取到的值正常时仍然是它优先。"""
+        first = None
         for compiled, user_idx, db_idx, pid_idx in self._variants:
             m = compiled.match(line)
-            if m:
-                return m, user_idx, db_idx, pid_idx
-        return None
+            if not m:
+                continue
+            hit = (m, user_idx, db_idx, pid_idx)
+            if first is None:
+                first = hit
+            if not db_idx and not user_idx:
+                return hit                      # 兜底行头, 或这个前缀本来就不带库名用户名
+            if ((not db_idx or _ident_like(m.group(db_idx))) and
+                    (not user_idx or _ident_like(m.group(user_idx)))):
+                return hit
+        if first is None:
+            return None
+        return first[0], None, None, None       # 有命中但库名/用户名都不像标识符: 只当行头, 字段记 unknown
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
         # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
-        # (VastBase 日志实际不带时区词; 时间格式见 elog.cpp setup_formatted_log_time)
+        # (实测日志的时间戳不带时区词; 源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time,
+        # 所以仍按可选处理)
         '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
         '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
         '%u': (r'(\S+)',          True),
@@ -24636,8 +24692,10 @@ log_line_prefix = get_log_line_prefix()
 # '%m %r %d %u [%x] [%p]'、(3) 标准配置值 '%m %c %d %p %a %x %n %e ' (日志是改前缀之前写的, 或来自
 # 配置不同的另一节点); (4) 都对不上时只按兜底行头认, 取不到的字段记 unknown —— 不把后面的日志整段
 # 当成上一条语句的续行。
-_known = [log_line_prefix] + [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
-                                if p.strip() != log_line_prefix.strip()]
+# get_log_line_prefix() 在 psql 超时时返回 None: 没有当前前缀就只按官方形态和兜底行头认。
+_known = ([log_line_prefix] if log_line_prefix else []) + \
+    [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
+     if p.strip() != (log_line_prefix or '').strip()]
 header_re = _LogHeader([parse_log_line_prefix(p) for p in _known]
                        + [(_GENERIC_HEADER, None, None, None)])
 
