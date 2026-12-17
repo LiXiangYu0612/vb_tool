@@ -12072,6 +12072,30 @@ def get_log_line_prefix():
     print("ERROR: Cannot determine log_line_prefix", file=sys.stderr)
     sys.exit(1)
 
+# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译,
+# 词表取自产品自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+_LEVEL_TAGS = (r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
+               r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)')
+
+# 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。
+_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.*?'
+                             r'(?:\s+\d+)?\s*(?:\[\w+\])?\s*' + _LEVEL_TAGS + r':\s+')
+
+class _LogHeader(object):
+    """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
+
+    def __init__(self, variants):
+        self._variants = variants            # [(正则, user_idx, db_idx, pid_idx), ...] 按尝试顺序
+
+    def match(self, line):
+        for compiled, user_idx, db_idx, pid_idx in self._variants:
+            m = compiled.match(line)
+            if m:
+                return m, user_idx, db_idx, pid_idx
+        return None
+
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
         # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
@@ -12119,12 +12143,8 @@ def parse_log_line_prefix(prefix):
         r'^' +
         ''.join(regex_parts) +
         r'(?:\s+\d+)?'
-        r'\s*(?:\[\w+\])?\s*'
-        # 级别名在中文 locale 下经 _() 翻译 (elog.cpp send_message_to_server_log); 词表取自产品
-        # 自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
-        # -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
-        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
-        r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)'
+        r'\s*(?:\[\w+\])?\s*' +
+        _LEVEL_TAGS +
         r':\s+'
     )
     compiled = re.compile(full_pattern)
@@ -12141,13 +12161,21 @@ def parse_log_line_prefix(prefix):
     return compiled, user_idx, db_idx, pid_idx
 
 log_line_prefix = get_log_line_prefix()
-header_re, user_idx, db_idx, pid_idx = parse_log_line_prefix(log_line_prefix)
+# 行头匹配的尝试顺序: (1) 实例当前的 log_line_prefix; 对不上再按两种官方形态 —— (2) 安装默认值
+# '%m %r %d %u [%x] [%p]'、(3) 标准配置值 '%m %c %d %p %a %x %n %e ' (日志是改前缀之前写的, 或来自
+# 配置不同的另一节点); (4) 都对不上时只按兜底行头认, 取不到的字段记 unknown —— 不把后面的日志整段
+# 当成上一条语句的续行。
+_known = [log_line_prefix] + [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
+                                if p.strip() != log_line_prefix.strip()]
+header_re = _LogHeader([parse_log_line_prefix(p) for p in _known]
+                       + [(_GENERIC_HEADER, None, None, None)])
 
 def extract_meta(line):
-    m = header_re.match(line)
-    if not m:
+    hit = header_re.match(line)
+    if not hit:
         return 'unknown', 'unknown', None
-    g = m.groups()
+    g, user_idx, db_idx, pid_idx = hit
+    g = g.groups()
     db   = g[db_idx   - 1] if (db_idx   and db_idx   <= len(g)) else 'unknown'
     user = g[user_idx - 1] if (user_idx and user_idx <= len(g)) else 'unknown'
     pid  = g[pid_idx  - 1].strip('[]') if (pid_idx and pid_idx <= len(g)) else None
@@ -24515,6 +24543,30 @@ def get_log_line_prefix():
     print("ERROR: Cannot determine log_line_prefix", file=sys.stderr)
     sys.exit(1)
 
+# 级别标记 = 级别名 + ":  " (elog.cpp send_message_to_server_log); 中文 locale 下级别名经 _() 翻译,
+# 词表取自产品自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
+# -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
+_LEVEL_TAGS = (r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
+               r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)')
+
+# 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。
+_GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.*?'
+                             r'(?:\s+\d+)?\s*(?:\[\w+\])?\s*' + _LEVEL_TAGS + r':\s+')
+
+class _LogHeader(object):
+    """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
+
+    def __init__(self, variants):
+        self._variants = variants            # [(正则, user_idx, db_idx, pid_idx), ...] 按尝试顺序
+
+    def match(self, line):
+        for compiled, user_idx, db_idx, pid_idx in self._variants:
+            m = compiled.match(line)
+            if m:
+                return m, user_idx, db_idx, pid_idx
+        return None
+
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
         # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
@@ -24562,12 +24614,8 @@ def parse_log_line_prefix(prefix):
         r'^' +
         ''.join(regex_parts) +
         r'(?:\s+\d+)?'
-        r'\s*(?:\[\w+\])?\s*'
-        # 级别名在中文 locale 下经 _() 翻译 (elog.cpp send_message_to_server_log); 词表取自产品
-        # 自带翻译文件 postgres-9.2.mo (实测): LOG/ERROR/WARNING/FATAL/DEBUG/INFO/NOTICE/DETAIL
-        # -> 日志/错误/警告/致命错误/调试/信息/注意/详细信息 (PANIC 未翻译)
-        r'(?:LOG|ERROR|WARNING|FATAL|PANIC|DEBUG\d*|INFO|NOTICE|DETAIL'
-        r'|日志|错误|警告|致命错误|调试|信息|注意|详细信息)'
+        r'\s*(?:\[\w+\])?\s*' +
+        _LEVEL_TAGS +
         r':\s+'
     )
     compiled = re.compile(full_pattern)
@@ -24584,13 +24632,21 @@ def parse_log_line_prefix(prefix):
     return compiled, user_idx, db_idx, pid_idx
 
 log_line_prefix = get_log_line_prefix()
-header_re, user_idx, db_idx, pid_idx = parse_log_line_prefix(log_line_prefix)
+# 行头匹配的尝试顺序: (1) 实例当前的 log_line_prefix; 对不上再按两种官方形态 —— (2) 安装默认值
+# '%m %r %d %u [%x] [%p]'、(3) 标准配置值 '%m %c %d %p %a %x %n %e ' (日志是改前缀之前写的, 或来自
+# 配置不同的另一节点); (4) 都对不上时只按兜底行头认, 取不到的字段记 unknown —— 不把后面的日志整段
+# 当成上一条语句的续行。
+_known = [log_line_prefix] + [p for p in ('%m %r %d %u [%x] [%p]', '%m %c %d %p %a %x %n %e ')
+                                if p.strip() != log_line_prefix.strip()]
+header_re = _LogHeader([parse_log_line_prefix(p) for p in _known]
+                       + [(_GENERIC_HEADER, None, None, None)])
 
 def extract_meta(line):
-    m = header_re.match(line)
-    if not m:
+    hit = header_re.match(line)
+    if not hit:
         return 'unknown', 'unknown', None
-    g = m.groups()
+    g, user_idx, db_idx, pid_idx = hit
+    g = g.groups()
     db   = g[db_idx   - 1] if (db_idx   and db_idx   <= len(g)) else 'unknown'
     user = g[user_idx - 1] if (user_idx and user_idx <= len(g)) else 'unknown'
     pid  = g[pid_idx  - 1].strip('[]') if (pid_idx and pid_idx <= len(g)) else None
