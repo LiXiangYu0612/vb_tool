@@ -12083,17 +12083,21 @@ _IP_TOKEN_RE = re.compile(r'(?:\d{1,3}\.){3}\d{1,3}(?:\(\d+\)|:\d+)?$')
 _SESS_TOKEN_RE = re.compile(r'[0-9A-Fa-f]+\.\d+$')
 
 def _ident_like(v):
-    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口)、
-    localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了 (elog.cpp log_line_prefix)。"""
+    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口,
+    含 IPv6 的 :: 写法)、localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了
+    (elog.cpp log_line_prefix)。"""
     if v == '[unknown]':
         return True
-    return not (v.startswith('[') or v == 'localhost' or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
+    return not (v.startswith('[') or v == 'localhost' or '::' in v
+                or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
 
 # 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
-# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。前缀部分限长、尾部的空白只
-# 吞一次: 原写法两个 \s* 夹着可选组, 遇到长空白串会三次方回溯 (400 个空格 0.3 秒, 翻倍涨 8 倍)。
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。对单行必须是常数时间: 前缀部分
+# 限长, 尾部各段长度有界 (内核在查询 id、模块名、级别标记之间各打 1 个空格, 查询 id 最多 20 位, 模块名
+# 最长 15 字符)。两个 \s* 夹着可选组的写法遇到长空白串会三次方回溯 (400 个空格 0.3 秒), 只换成 \s*
+# 仍是线性 (2 万个空格 1.8 秒)。
 _GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.{0,1000}?'
-                             r'\s*(?:\d+\s+)?(?:\[\w+\]\s+)?' + _LEVEL_TAGS + r':\s+')
+                             r'\s{0,8}(?:\d{1,20}\s{1,8})?(?:\[\w{1,64}\]\s{1,8})?' + _LEVEL_TAGS + r':\s+')
 
 class _LogHeader(object):
     """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
@@ -12124,18 +12128,18 @@ class _LogHeader(object):
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
-        # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
-        # (实测日志的时间戳不带时区词; 源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time,
-        # 所以仍按可选处理)
+        # 时间后的时区词都按可选处理, 但先后相反。%m 放到最后才匹配: 实测日志的时间戳不带时区词, 先吃
+        # 时区词会把后一个字段整体串位 (源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time)。
+        # %t / %s 内核恒打时区词 (elog.cpp log_line_prefix case 't'、setup_formatted_start_time), 先吃才对。
         '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
-        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
+        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),
         '%u': (r'(\S+)',          True),
         '%d': (r'(\S+)',          True),
         '%p': (r'(\d+|\[\d+\])', True),
         '%h': (r'\S+',            False),
         '%r': (r'\S+',            False),
         '%l': (r'\d+',            False),
-        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),   # 会话启动时间, 同 %t 形态
+        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),   # 会话启动时间, 同 %t 形态
         '%c': (r'\S+',            False),
         '%x': (r'\S+',            False),
         '%v': (r'\S+',            False),
@@ -24583,17 +24587,21 @@ _IP_TOKEN_RE = re.compile(r'(?:\d{1,3}\.){3}\d{1,3}(?:\(\d+\)|:\d+)?$')
 _SESS_TOKEN_RE = re.compile(r'[0-9A-Fa-f]+\.\d+$')
 
 def _ident_like(v):
-    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口)、
-    localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了 (elog.cpp log_line_prefix)。"""
+    """按前缀取到的库名/用户名像不像标识符。不像的: [..] (内核取不到时输出的 [unknown] 放行)、IP(端口,
+    含 IPv6 的 :: 写法)、localhost、会话ID —— 这些是内核给 %r/%h/%c 打印的值, 多半是被错位的字段拿走了
+    (elog.cpp log_line_prefix)。"""
     if v == '[unknown]':
         return True
-    return not (v.startswith('[') or v == 'localhost' or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
+    return not (v.startswith('[') or v == 'localhost' or '::' in v
+                or _IP_TOKEN_RE.match(v) or _SESS_TOKEN_RE.match(v))
 
 # 兜底行头: 行首时间戳 + 任意前缀字段 + 内核固定追加的 " <查询id> [<模块名>] " + 级别标记
-# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。前缀部分限长、尾部的空白只
-# 吞一次: 原写法两个 \s* 夹着可选组, 遇到长空白串会三次方回溯 (400 个空格 0.3 秒, 翻倍涨 8 倍)。
+# (elog.cpp log_line_prefix 末尾)。只在下面的前缀正则都对不上时用到。对单行必须是常数时间: 前缀部分
+# 限长, 尾部各段长度有界 (内核在查询 id、模块名、级别标记之间各打 1 个空格, 查询 id 最多 20 位, 模块名
+# 最长 15 字符)。两个 \s* 夹着可选组的写法遇到长空白串会三次方回溯 (400 个空格 0.3 秒), 只换成 \s*
+# 仍是线性 (2 万个空格 1.8 秒)。
 _GENERIC_HEADER = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s.{0,1000}?'
-                             r'\s*(?:\d+\s+)?(?:\[\w+\]\s+)?' + _LEVEL_TAGS + r':\s+')
+                             r'\s{0,8}(?:\d{1,20}\s{1,8})?(?:\[\w{1,64}\]\s{1,8})?' + _LEVEL_TAGS + r':\s+')
 
 class _LogHeader(object):
     """日志行头匹配器。match(line): 命中返回 (match 对象, user_idx, db_idx, pid_idx), 没命中返回 None。"""
@@ -24624,18 +24632,18 @@ class _LogHeader(object):
 
 def parse_log_line_prefix(prefix):
     PLACEHOLDER_PATTERNS = {
-        # 时间后的时区词可选, 且放到最后才匹配: 先吃时区词会连同后一个字段整体串位
-        # (实测日志的时间戳不带时区词; 源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time,
-        # 所以仍按可选处理)
+        # 时间后的时区词都按可选处理, 但先后相反。%m 放到最后才匹配: 实测日志的时间戳不带时区词, 先吃
+        # 时区词会把后一个字段整体串位 (源码里 %m 的格式串带 %Z, 见 elog.cpp setup_formatted_log_time)。
+        # %t / %s 内核恒打时区词 (elog.cpp log_line_prefix case 't'、setup_formatted_start_time), 先吃才对。
         '%m': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?:\s+\S+)??', False),
-        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),
+        '%t': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),
         '%u': (r'(\S+)',          True),
         '%d': (r'(\S+)',          True),
         '%p': (r'(\d+|\[\d+\])', True),
         '%h': (r'\S+',            False),
         '%r': (r'\S+',            False),
         '%l': (r'\d+',            False),
-        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)??',       False),   # 会话启动时间, 同 %t 形态
+        '%s': (r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+\S+)?',       False),   # 会话启动时间, 同 %t 形态
         '%c': (r'\S+',            False),
         '%x': (r'\S+',            False),
         '%v': (r'\S+',            False),
