@@ -1,13 +1,13 @@
 #!/bin/bash
 #--------------------------------------------------------------------------------
 #-- File name:   vb_tool
-#-- Version  ：  v2.6.17
+#-- Version  ：  v2.6.18
 #-- Commit at： 2026-10-11 17:25:00
 #-- Purpose:     Vastbase Script Tool
 #-- Author:      MVS & Second-line Team
 #--------------------------------------------------------------------------------
 set -o pipefail
-export VB_TOOL_VERSION="2.6.17"
+export VB_TOOL_VERSION="2.6.18"
 show_help() {
     echo "Vastbase Script Tool (vb_tool)"
     echo ""
@@ -1208,21 +1208,24 @@ planbyline() {
 
 flamegraph_help() {
     echo "Options for flamegraph:"
-    echo "  Usage: vb_tool flamegraph [-p <pid> | -t <tid>] [-s <seconds>]"
-    echo "  Description: collect CPU perf data (call chains recorded with DWARF"
-    echo "               unwinding) and generate an interactive SVG flame graph"
+    echo "  Usage: vb_tool flamegraph [-p <pid> | -t <tid>] [-s <seconds>] [-c]"
+    echo "  Description: collect CPU perf data and generate an interactive SVG flame graph"
     echo "  Options:"
     echo "    -p: target process PID (optional, default: sample all processes)"
     echo "    -t: target thread TID (optional; perf records only that thread --"
     echo "        use for single-thread CPU attribution, e.g. one backend worker)"
     echo "        -p and -t are mutually exclusive"
     echo "    -s: sampling duration in seconds (optional, default: 10)"
-    echo "  Output: /tmp/vb_flame_<timestamp>.<pid>/perf_<timestamp>.tar.gz containing:"
-    echo "    perf_<timestamp>.svg        - interactive flame graph"
-    echo "    perf_<timestamp>.script.txt - detailed call stacks (perf script)"
-    echo "    perf_<timestamp>.report.txt - per-symbol overhead with call chains"
-    echo "                                   (perf report, Children/Self %)"
-    echo "  perf.data is removed after the package is created."
+    echo "    -c: detailed call-chain package: tar.gz containing"
+    echo "        perf_<timestamp>.svg + perf_<timestamp>.script.txt +"
+    echo "        perf_<timestamp>.report.txt (default: single perf_<timestamp>.svg only)"
+    echo "  Call graph: frame pointers (perf record -g) by default; if stack coverage is"
+    echo "  low, automatically retried with --call-graph dwarf and the better one is kept."
+    echo "  Output: /tmp/vb_flame_<timestamp>.<pid>/"
+    echo "    default: perf_<timestamp>.svg"
+    echo "    -c     : perf_<timestamp>.tar.gz (svg + script.txt + report.txt)"
+    echo "  Stack quality (coverage / average depth) is printed after collection."
+    echo "  On low stack quality perf.data is kept in the output directory for offline unwinding."
     echo ""
 }
 
@@ -1230,6 +1233,7 @@ run_flamegraph() {
     local PID=""
     local TID=""
     local SLEEP=10
+    local DETAIL=0
     # ★每次运行独立子目录 (2026-11-26 复核): 固定 /tmp/perf.data 会被并发会话
     #   互相覆盖; 上次以 root 跑过的残留 perf.data 属主 root, vastbase 的 perf
     #   record 打不开且 rm 不掉, 故障持续。产物路径形态不变(仍在 /tmp 下)。
@@ -1246,15 +1250,16 @@ run_flamegraph() {
     # ---------- cleanup on exit ----------
     # trap 清工具目录与可能残留的 perf.data; OUTPUT_DIR(含成功交付物)保留,
     # 失败路径可能留下带部分产物的子目录——按运行命名隔离, 无害
-    trap "rm -rf '$FLAMEGRAPH_DIR' '$OUTPUT_DIR/perf.data'" RETURN
+    trap "rm -rf '$FLAMEGRAPH_DIR'" RETURN
 
     # ---------- parse options ----------
     local OPTIND=1
-    while getopts "p:t:s:" opt; do
+    while getopts "p:t:s:c" opt; do
         case $opt in
             p) PID=$OPTARG ;;
             t) TID=$OPTARG ;;
             s) SLEEP=$OPTARG ;;
+            c) DETAIL=1 ;;
             *)
                 echo "Error: unknown option -$OPTARG" >&2
                 return 1
@@ -1281,6 +1286,10 @@ run_flamegraph() {
     fi
     if [ -n "$TID" ] && [ ! -d "/proc/$TID/task/$TID" ]; then
         echo "Error: /proc/$TID/task/$TID not found (TID must be a thread id, not the process pid)" >&2
+        return 1
+    fi
+    if [ -n "$PID" ] && [ ! -d "/proc/$PID" ]; then
+        echo "Error: /proc/$PID not found" >&2
         return 1
     fi
 
@@ -3049,42 +3058,147 @@ FLAMEGRAPH_PL_EOF
     chmod +x "$FLAMEGRAPH_DIR/stackcollapse-perf.pl"
     chmod +x "$FLAMEGRAPH_DIR/flamegraph.pl"
 
-    # ---------- perf record ----------
-    # -t: thread-level filter (perf -t <tid>, still -a so DWARF unwinding sees
-    # the whole kernel context; only that thread's samples are kept)
-    local RECORD_CMD
+    # ---------- stack quality helpers ----------
+    # 统计 script.txt：样本行（perf script process_event 版式 "时间戳: period event:"）数、
+    # 有栈样本数、栈帧总行数（缩进行；callchain 每帧由 sample__fprintf_callchain 以 \t 开头）
+    _flame_quality() {
+        awk '
+            /^[ \t\r]*$/ { next }
+            /^#/ { next }
+            /:[ \t]+[0-9]+[ \t]+.*:/ {
+                if (tot > 0) { depth += cur; if (cur > 0) ws++ }
+                tot++; cur = 0; next
+            }
+            /^[ \t]/ { cur++; next }
+            {
+                if (tot > 0) { depth += cur; if (cur > 0) ws++ }
+                tot++; cur = 0
+            }
+            END {
+                if (tot > 0) { depth += cur; if (cur > 0) ws++ }
+                printf "%d %d %d\n", tot, ws, depth
+            }
+        ' "$1"
+    }
+    # 返回 "score coverage_pct avg_depth"
+    _flame_score() {
+        local tot=$1 ws=$2 depth=$3
+        if [ "$tot" -le 0 ]; then echo "-1 0 0"; return; fi
+        local cov=$((ws * 100 / tot))
+        local avg=0
+        if [ "$ws" -gt 0 ]; then avg=$((depth / ws)); fi
+        local s=$((cov * 100 + (avg > 99 ? 99 : avg)))
+        echo "$s $cov $avg"
+    }
+
+    # 采样目标：-t / -p / -a 三者有且仅有一个
+    local RANGE_OPT="-a"
     if [ -n "$TID" ]; then
-        RECORD_CMD="perf record -F 99 -a --call-graph dwarf -t $TID -o $OUTPUT_DIR/perf.data -- sleep $SLEEP"
-    elif [ -z "$PID" ]; then
-        RECORD_CMD="perf record -F 99 -a --call-graph dwarf -o $OUTPUT_DIR/perf.data -- sleep $SLEEP"
-    else
-        RECORD_CMD="perf record -F 99 -a --call-graph dwarf -p $PID -o $OUTPUT_DIR/perf.data -- sleep $SLEEP"
+        RANGE_OPT="-t $TID"
+    elif [ -n "$PID" ]; then
+        RANGE_OPT="-p $PID"
+    fi
+    if [ "$(id -u)" != "0" ]; then
+        echo "Note: running as non-root: only user-space samples are collected (no kernel stacks; kernel addresses unresolved)."
     fi
 
-    echo "====================================================================="
-    echo "FlameGraph Collection Started"
-    echo "====================================================================="
-    echo "PID      : ${PID:-all processes}"
-    echo "Duration : ${SLEEP}s"
-    echo "Output   : $SVG_FILE"
-    echo "====================================================================="
-    echo "Running: $RECORD_CMD"
-    eval $RECORD_CMD
-    if [ $? -ne 0 ] || [ ! -s "$OUTPUT_DIR/perf.data" ]; then
-        echo "Error: perf record failed (EACCES under perf_event_paranoid? wrong PID?) - no flame graph" >&2
+    # 调用链模式：先帧指针 -g（不依赖 .eh_frame）；栈质量不合格时自动换 dwarf 重采并取好的
+    local MODES="fp dwarf"
+    local BEST_MODE="" BEST_SCORE=-1 BEST_DATA="" BEST_SCRIPT=""
+    local BEST_TOT=0 BEST_WS=0 BEST_DEPTH=0 BEST_COV=0 BEST_AVG=0 BEST_GOOD=0
+    local SAW_EMPTY=0
+    local SCRIPT_ERR="$OUTPUT_DIR/perf.script.err"
+    local mode
+    for mode in $MODES; do
+        local CG_OPT="-g"
+        if [ "$mode" = "dwarf" ]; then CG_OPT="--call-graph dwarf"; fi
+        local DATA_FILE="$OUTPUT_DIR/perf.data.$mode"
+        local SCRIPT_TRY="$OUTPUT_DIR/perf.$mode.script.txt"
+        rm -f "$DATA_FILE" "$SCRIPT_TRY"
+        local RECORD_CMD="perf record -F 99 $RANGE_OPT $CG_OPT -o $DATA_FILE -- sleep $SLEEP"
+
+        echo "====================================================================="
+        echo "FlameGraph Collection Started"
+        echo "====================================================================="
+        echo "PID      : ${PID:-${TID:-all processes}}"
+        echo "Duration : ${SLEEP}s"
+        echo "Callgraph: $mode"
+        if [ "$DETAIL" -eq 1 ]; then
+            echo "Output   : $TAR_FILE"
+        else
+            echo "Output   : $SVG_FILE"
+        fi
+        echo "====================================================================="
+        echo "Running: $RECORD_CMD"
+        eval $RECORD_CMD
+        if [ $? -ne 0 ] || [ ! -s "$DATA_FILE" ]; then
+            echo "Warning: perf record failed in $mode mode" >&2
+            rm -f "$DATA_FILE" "$SCRIPT_TRY"
+            continue
+        fi
+
+        echo "Generating detailed call stacks (perf script)..."
+        if ! perf script -F comm,pid,tid,time,period,event,ip,sym,dso,symoff -i "$DATA_FILE" > "$SCRIPT_TRY" 2>"$SCRIPT_ERR"; then
+            local _err1=$(head -1 "$SCRIPT_ERR" 2>/dev/null)
+            echo "Warning: perf script -F failed (${_err1:-unknown}); falling back to default fields" >&2
+            if ! perf script -i "$DATA_FILE" > "$SCRIPT_TRY" 2>>"$SCRIPT_ERR"; then
+                echo "Error: perf script failed" >&2
+                rm -f "$DATA_FILE" "$SCRIPT_TRY"
+                continue
+            fi
+        fi
+        rm -f "$SCRIPT_ERR"
+
+        local QTOTAL QWS QDEPTH COV AVG SCORE GOOD=0
+        read QTOTAL QWS QDEPTH < <(_flame_quality "$SCRIPT_TRY")
+        read SCORE COV AVG < <(_flame_score "$QTOTAL" "$QWS" "$QDEPTH")
+        echo "Stack check ($mode): $QWS/$QTOTAL samples have call chains (${COV}%), avg depth ${AVG}"
+        if [ "$QTOTAL" -le 0 ]; then
+            SAW_EMPTY=1
+            echo "Warning: no samples captured in $mode mode (is the target PID/TID active?)" >&2
+            rm -f "$DATA_FILE" "$SCRIPT_TRY"
+            continue
+        fi
+        if [ "$COV" -ge 60 ] && [ "$AVG" -ge 2 ]; then
+            GOOD=1
+        fi
+        if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+            if [ -n "$BEST_DATA" ]; then rm -f "$BEST_DATA" "$BEST_SCRIPT"; fi
+            BEST_MODE=$mode; BEST_SCORE=$SCORE; BEST_DATA=$DATA_FILE; BEST_SCRIPT=$SCRIPT_TRY
+            BEST_TOT=$QTOTAL; BEST_WS=$QWS; BEST_DEPTH=$QDEPTH; BEST_COV=$COV; BEST_AVG=$AVG; BEST_GOOD=$GOOD
+        else
+            rm -f "$DATA_FILE" "$SCRIPT_TRY"
+        fi
+        if [ "$GOOD" -eq 1 ]; then break; fi
+        if [ "$mode" = "fp" ]; then
+            echo "Warning: frame-pointer stacks look incomplete (coverage ${COV}%, avg depth ${AVG}); retrying with DWARF unwind..." >&2
+        fi
+    done
+
+    if [ -z "$BEST_DATA" ]; then
+        if [ "$SAW_EMPTY" -eq 1 ]; then
+            echo "Error: no samples captured in any call-graph mode (target PID/TID not active or wrong target?) - no flame graph" >&2
+        else
+            echo "Error: perf record failed in all call-graph modes (EACCES under perf_event_paranoid? wrong PID?) - no flame graph" >&2
+        fi
         rm -f "$OUTPUT_DIR/perf.data"
         return 1
     fi
+    mv -f "$BEST_DATA" "$OUTPUT_DIR/perf.data"
+    mv -f "$BEST_SCRIPT" "$SCRIPT_FILE"
+    echo "Selected call chain mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+    if [ "$BEST_GOOD" -ne 1 ]; then
+        echo "Warning: call stacks are incomplete in every tried mode (coverage ${BEST_COV}%, avg depth ${BEST_AVG});" >&2
+        echo "         the target binary may lack unwind info (.eh_frame) and frame pointers." >&2
+    fi
 
     # ---------- generate flame graph ----------
-    echo "Generating detailed call stacks (perf script)..."
-    perf script -F comm,pid,tid,cpu,time,period,event,ip,sym,dso,symoff -i "$OUTPUT_DIR/perf.data" > "$SCRIPT_FILE" 2>/dev/null || \
-        perf script -i "$OUTPUT_DIR/perf.data" > "$SCRIPT_FILE" || \
-        { echo "Error: perf script failed" >&2; rm -f "$OUTPUT_DIR/perf.data"; return 1; }
-    echo "Generating overhead report (perf report)..."
-    perf report --stdio --header --children -i "$OUTPUT_DIR/perf.data" > "$REPORT_FILE" 2>/dev/null || \
-        { echo "Error: perf report failed" >&2; rm -f "$OUTPUT_DIR/perf.data" "$SCRIPT_FILE"; return 1; }
-    perl "$FLAMEGRAPH_DIR/stackcollapse-perf.pl" --all "$SCRIPT_FILE" > "$OUTPUT_DIR/perf.folded" || { echo "Error: stackcollapse-perf.pl failed" >&2; rm -f "$OUTPUT_DIR/perf.data" "$SCRIPT_FILE" "$REPORT_FILE"; return 1; }
+    if [ "$DETAIL" -eq 1 ]; then
+        echo "Generating overhead report (perf report)..."
+        perf report --stdio --header --children -i "$OUTPUT_DIR/perf.data" > "$REPORT_FILE" 2>/dev/null || \
+            { echo "Error: perf report failed" >&2; rm -f "$OUTPUT_DIR/perf.data" "$SCRIPT_FILE"; return 1; }
+    fi
+    perl "$FLAMEGRAPH_DIR/stackcollapse-perf.pl" --all "$SCRIPT_FILE" > "$OUTPUT_DIR/perf.folded" || { echo "Error: stackcollapse-perf.pl failed" >&2; rm -f "$OUTPUT_DIR/perf.data" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE"; return 1; }
 
     echo "Generating flame graph..."
     perl "$FLAMEGRAPH_DIR/flamegraph.pl" "$OUTPUT_DIR/perf.folded" > "$SVG_FILE"
@@ -3095,17 +3209,39 @@ FLAMEGRAPH_PL_EOF
         return 1
     fi
 
-    # ---------- package SVG + detailed stacks, then drop perf.data ----------
-    echo "Packaging output..."
-    tar -czf "$TAR_FILE" -C "$OUTPUT_DIR" "$(basename "$SVG_FILE")" "$(basename "$SCRIPT_FILE")" "$(basename "$REPORT_FILE")" || { echo "Error: tar failed (SVG/call stacks kept loose in $OUTPUT_DIR)" >&2; rm -f "$OUTPUT_DIR/perf.data" "$OUTPUT_DIR/perf.folded"; return 1; }
-    rm -f "$OUTPUT_DIR/perf.data" "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE" "$SVG_FILE"
-
-    echo "====================================================================="
-    echo "Flame graph package generated at $TAR_FILE"
-    echo "  perf_$TS.svg        : interactive flame graph"
-    echo "  perf_$TS.script.txt : detailed call stacks (perf script)"
-    echo "  perf_$TS.report.txt : per-symbol overhead + call chains (perf report)"
-    echo "====================================================================="
+    if [ "$DETAIL" -eq 1 ]; then
+        # ---------- -c: package SVG + script.txt + report.txt, then drop perf.data ----------
+        echo "Packaging output..."
+        tar -czf "$TAR_FILE" -C "$OUTPUT_DIR" "$(basename "$SVG_FILE")" "$(basename "$SCRIPT_FILE")" "$(basename "$REPORT_FILE")" || { echo "Error: tar failed (SVG/call stacks kept loose in $OUTPUT_DIR)" >&2; return 1; }
+        if [ "$BEST_GOOD" -eq 1 ]; then
+            rm -f "$OUTPUT_DIR/perf.data" "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE" "$SVG_FILE"
+        else
+            local _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
+            echo "Note: perf.data kept for offline re-unwinding: $OUTPUT_DIR/perf.data (${_psize} bytes)"
+            rm -f "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE" "$SVG_FILE"
+        fi
+        echo "====================================================================="
+        echo "Flame graph package generated at $TAR_FILE"
+        echo "  perf_$TS.svg        : interactive flame graph"
+        echo "  perf_$TS.script.txt : detailed call stacks (perf script)"
+        echo "  perf_$TS.report.txt : per-symbol overhead + call chains (perf report)"
+        echo "  call graph mode     : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+        echo "====================================================================="
+    else
+        # ---------- default: single SVG only ----------
+        local _psize=0
+        if [ "$BEST_GOOD" -eq 1 ]; then
+            rm -f "$OUTPUT_DIR/perf.data"; _psize=-1
+        else
+            _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
+            echo "Note: perf.data kept for offline re-unwinding: $OUTPUT_DIR/perf.data (${_psize} bytes)"
+        fi
+        rm -f "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE"
+        echo "====================================================================="
+        echo "Flame graph generated at $SVG_FILE"
+        echo "  call graph mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+        echo "====================================================================="
+    fi
     return 0
 }
 
