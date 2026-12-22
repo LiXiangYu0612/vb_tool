@@ -36376,9 +36376,11 @@ run_se() {
         if (h > 1) {
             printf "Error: [%s] matches %d events -- pick one:\n\n", q, h
             c = 0
-            for (i = 1; i <= n; i++) if (index(lc(name[i]), qq) > 0 && c < 25) {
+            # 匹配数 <50 时全部列出；>=50 时仍只列前 25 个并标注剩余数
+            slimit = (h < 50) ? h : 25
+            for (i = 1; i <= n; i++) if (index(lc(name[i]), qq) > 0 && c < slimit) {
                 printf "  %-44s [%s]\n", name[i], type[i]; c++ }
-            if (h > 25) printf "  ... (%d more)\n", h - 25
+            if (h > slimit) printf "  ... (%d more)\n", h - slimit
             printf "\n  usage: vb_tool se <full_event_name>\n"
             exit 1
         }
