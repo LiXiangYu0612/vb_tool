@@ -1208,7 +1208,7 @@ planbyline() {
 
 flamegraph_help() {
     echo "Options for flamegraph:"
-    echo "  Usage: vb_tool flamegraph [-p <pid> | -t <tid>] [-s <seconds>] [-c]"
+    echo "  Usage: vb_tool flamegraph [-p <pid> | -t <tid>] [-s <seconds>] [-c] [-S] [-k]"
     echo "  Description: collect CPU perf data and generate an interactive SVG flame graph"
     echo "  Options:"
     echo "    -p: target process PID (optional, default: sample all processes)"
@@ -1219,8 +1219,13 @@ flamegraph_help() {
     echo "    -c: detailed call-chain package: tar.gz containing"
     echo "        perf_<timestamp>.svg + perf_<timestamp>.script.txt +"
     echo "        perf_<timestamp>.report.txt (default: single perf_<timestamp>.svg only)"
-    echo "  Call graph: frame pointers (perf record -g) by default; if stack coverage is"
-    echo "  low, automatically retried with --call-graph dwarf and the better one is kept."
+    echo "  -S: strict stack quality (coverage>=85%, avg depth>=5, symbol>=80%)"
+    echo "  -k: keep raw perf.data even when stack quality is good"
+    echo "  Call graph: frame pointers (perf record -g) by default; if stack quality is"
+    echo "  insufficient, automatically retried with --call-graph dwarf, then lbr; the"
+    echo "  best result is kept."
+    echo "  Stack quality gates: sample count, call-chain coverage, avg depth, symbol"
+    echo "  resolution; details are printed after collection."
     echo "  Output: /tmp/vb_flame_<timestamp>.<pid>/"
     echo "    default: perf_<timestamp>.svg"
     echo "    -c     : perf_<timestamp>.tar.gz (svg + script.txt + report.txt)"
@@ -1234,6 +1239,8 @@ run_flamegraph() {
     local TID=""
     local SLEEP=10
     local DETAIL=0
+    local STRICT=0
+    local KEEP_DATA=0
     # ★每次运行独立子目录 (2026-11-26 复核): 固定 /tmp/perf.data 会被并发会话
     #   互相覆盖; 上次以 root 跑过的残留 perf.data 属主 root, vastbase 的 perf
     #   record 打不开且 rm 不掉, 故障持续。产物路径形态不变(仍在 /tmp 下)。
@@ -1254,12 +1261,14 @@ run_flamegraph() {
 
     # ---------- parse options ----------
     local OPTIND=1
-    while getopts "p:t:s:c" opt; do
+    while getopts "p:t:s:ckS" opt; do
         case $opt in
             p) PID=$OPTARG ;;
             t) TID=$OPTARG ;;
             s) SLEEP=$OPTARG ;;
             c) DETAIL=1 ;;
+            k) KEEP_DATA=1 ;;
+            S) STRICT=1 ;;
             *)
                 echo "Error: unknown option -$OPTARG" >&2
                 return 1
@@ -3069,26 +3078,32 @@ FLAMEGRAPH_PL_EOF
                 if (tot > 0) { depth += cur; if (cur > 0) ws++ }
                 tot++; cur = 0; next
             }
-            /^[ \t]/ { cur++; next }
+            /^[ \t]/ {
+                cur++; frames++
+                if ($0 ~ /\[unknown\]/ || $0 ~ /(^|[ \t])unknown($|[ \t(])/) unk++
+                next
+            }
             {
                 if (tot > 0) { depth += cur; if (cur > 0) ws++ }
                 tot++; cur = 0
             }
             END {
                 if (tot > 0) { depth += cur; if (cur > 0) ws++ }
-                printf "%d %d %d\n", tot, ws, depth
+                printf "%d %d %d %d %d\n", tot, ws, depth, frames, unk
             }
         ' "$1"
     }
     # 返回 "score coverage_pct avg_depth"
     _flame_score() {
-        local tot=$1 ws=$2 depth=$3
-        if [ "$tot" -le 0 ]; then echo "-1 0 0"; return; fi
+        local tot=$1 ws=$2 depth=$3 frames=$4 unk=$5
+        if [ "$tot" -le 0 ]; then echo "-1 0 0 0"; return; fi
         local cov=$((ws * 100 / tot))
         local avg=0
         if [ "$ws" -gt 0 ]; then avg=$((depth / ws)); fi
-        local s=$((cov * 100 + (avg > 99 ? 99 : avg)))
-        echo "$s $cov $avg"
+        local symcov=0
+        if [ "$frames" -gt 0 ]; then symcov=$(((frames - unk) * 100 / frames)); fi
+        local s=$((cov * 100 + (avg > 99 ? 99 : avg) + symcov / 2))
+        echo "$s $cov $avg $symcov"
     }
 
     # 采样目标：-t / -p / -a 三者有且仅有一个
@@ -3102,16 +3117,21 @@ FLAMEGRAPH_PL_EOF
         echo "Note: running as non-root: only user-space samples are collected (no kernel stacks; kernel addresses unresolved)."
     fi
 
-    # 调用链模式：先帧指针 -g（不依赖 .eh_frame）；栈质量不合格时自动换 dwarf 重采并取好的
-    local MODES="fp dwarf"
+    # 调用链模式：先帧指针 -g（不依赖 .eh_frame）；不合格时依次尝试 dwarf、lbr
+    local MODES="fp dwarf lbr"
+    local MIN_SAMPLES=$((99 * SLEEP / 10))
+    if [ "$MIN_SAMPLES" -lt 20 ]; then MIN_SAMPLES=20; fi
+    local COV_MIN=70 AVG_MIN=3 SYM_MIN=50
+    if [ "$STRICT" -eq 1 ]; then COV_MIN=85; AVG_MIN=5; SYM_MIN=80; fi
     local BEST_MODE="" BEST_SCORE=-1 BEST_DATA="" BEST_SCRIPT=""
-    local BEST_TOT=0 BEST_WS=0 BEST_DEPTH=0 BEST_COV=0 BEST_AVG=0 BEST_GOOD=0
+    local BEST_TOT=0 BEST_WS=0 BEST_DEPTH=0 BEST_COV=0 BEST_AVG=0 BEST_SYM=0 BEST_GOOD=0
     local SAW_EMPTY=0
     local SCRIPT_ERR="$OUTPUT_DIR/perf.script.err"
     local mode
     for mode in $MODES; do
         local CG_OPT="-g"
         if [ "$mode" = "dwarf" ]; then CG_OPT="--call-graph dwarf"; fi
+        if [ "$mode" = "lbr" ]; then CG_OPT="--call-graph lbr"; fi
         local DATA_FILE="$OUTPUT_DIR/perf.data.$mode"
         local SCRIPT_TRY="$OUTPUT_DIR/perf.$mode.script.txt"
         rm -f "$DATA_FILE" "$SCRIPT_TRY"
@@ -3149,29 +3169,37 @@ FLAMEGRAPH_PL_EOF
         fi
         rm -f "$SCRIPT_ERR"
 
-        local QTOTAL QWS QDEPTH COV AVG SCORE GOOD=0
-        read QTOTAL QWS QDEPTH < <(_flame_quality "$SCRIPT_TRY")
-        read SCORE COV AVG < <(_flame_score "$QTOTAL" "$QWS" "$QDEPTH")
-        echo "Stack check ($mode): $QWS/$QTOTAL samples have call chains (${COV}%), avg depth ${AVG}"
+        local QTOTAL QWS QDEPTH QFRAMES QUNK COV AVG SYMCOV SCORE GOOD=0
+        read QTOTAL QWS QDEPTH QFRAMES QUNK < <(_flame_quality "$SCRIPT_TRY")
+        read SCORE COV AVG SYMCOV < <(_flame_score "$QTOTAL" "$QWS" "$QDEPTH" "$QFRAMES" "$QUNK")
+        echo "Stack check ($mode): $QWS/$QTOTAL samples have call chains (${COV}%), avg depth ${AVG}, symbols $((QFRAMES-QUNK))/$QFRAMES (${SYMCOV}%); gates: samples>=${MIN_SAMPLES}, COV>=${COV_MIN}%, AVG>=${AVG_MIN}, SYM>=${SYM_MIN}%"
         if [ "$QTOTAL" -le 0 ]; then
             SAW_EMPTY=1
             echo "Warning: no samples captured in $mode mode (is the target PID/TID active?)" >&2
             rm -f "$DATA_FILE" "$SCRIPT_TRY"
             continue
         fi
-        if [ "$COV" -ge 60 ] && [ "$AVG" -ge 2 ]; then
+        if [ "$QTOTAL" -ge "$MIN_SAMPLES" ] && [ "$COV" -ge "$COV_MIN" ] && [ "$AVG" -ge "$AVG_MIN" ] && [ "$SYMCOV" -ge "$SYM_MIN" ]; then
             GOOD=1
         fi
-        if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+        local TAKE=0
+        if [ "$GOOD" -eq 1 ] && [ "$BEST_GOOD" -ne 1 ]; then
+            TAKE=1
+        elif [ "$GOOD" -eq "$BEST_GOOD" ] && [ "$SCORE" -gt "$BEST_SCORE" ]; then
+            TAKE=1
+        fi
+        if [ "$TAKE" -eq 1 ]; then
             if [ -n "$BEST_DATA" ]; then rm -f "$BEST_DATA" "$BEST_SCRIPT"; fi
             BEST_MODE=$mode; BEST_SCORE=$SCORE; BEST_DATA=$DATA_FILE; BEST_SCRIPT=$SCRIPT_TRY
-            BEST_TOT=$QTOTAL; BEST_WS=$QWS; BEST_DEPTH=$QDEPTH; BEST_COV=$COV; BEST_AVG=$AVG; BEST_GOOD=$GOOD
+            BEST_TOT=$QTOTAL; BEST_WS=$QWS; BEST_DEPTH=$QDEPTH; BEST_COV=$COV; BEST_AVG=$AVG; BEST_SYM=$SYMCOV; BEST_GOOD=$GOOD
         else
             rm -f "$DATA_FILE" "$SCRIPT_TRY"
         fi
         if [ "$GOOD" -eq 1 ]; then break; fi
         if [ "$mode" = "fp" ]; then
-            echo "Warning: frame-pointer stacks look incomplete (coverage ${COV}%, avg depth ${AVG}); retrying with DWARF unwind..." >&2
+            echo "Warning: frame-pointer stacks below quality gates (coverage ${COV}%, avg depth ${AVG}, symbols ${SYMCOV}%); retrying with DWARF unwind..." >&2
+        elif [ "$mode" = "dwarf" ]; then
+            echo "Warning: DWARF stacks below quality gates (coverage ${COV}%, avg depth ${AVG}, symbols ${SYMCOV}%); retrying with hardware LBR..." >&2
         fi
     done
 
@@ -3186,9 +3214,9 @@ FLAMEGRAPH_PL_EOF
     fi
     mv -f "$BEST_DATA" "$OUTPUT_DIR/perf.data"
     mv -f "$BEST_SCRIPT" "$SCRIPT_FILE"
-    echo "Selected call chain mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+    echo "Selected call chain mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG}, symbols ${BEST_SYM}%)"
     if [ "$BEST_GOOD" -ne 1 ]; then
-        echo "Warning: call stacks are incomplete in every tried mode (coverage ${BEST_COV}%, avg depth ${BEST_AVG});" >&2
+        echo "Warning: call stacks are incomplete in every tried mode (coverage ${BEST_COV}%, avg depth ${BEST_AVG}, symbols ${BEST_SYM}%);" >&2
         echo "         the target binary may lack unwind info (.eh_frame) and frame pointers." >&2
     fi
 
@@ -3214,7 +3242,13 @@ FLAMEGRAPH_PL_EOF
         echo "Packaging output..."
         tar -czf "$TAR_FILE" -C "$OUTPUT_DIR" "$(basename "$SVG_FILE")" "$(basename "$SCRIPT_FILE")" "$(basename "$REPORT_FILE")" || { echo "Error: tar failed (SVG/call stacks kept loose in $OUTPUT_DIR)" >&2; return 1; }
         if [ "$BEST_GOOD" -eq 1 ]; then
-            rm -f "$OUTPUT_DIR/perf.data" "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE" "$SVG_FILE"
+            if [ "$KEEP_DATA" -eq 1 ]; then
+                local _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
+                echo "Note: perf.data kept (-k): $OUTPUT_DIR/perf.data (${_psize} bytes)"
+            else
+                rm -f "$OUTPUT_DIR/perf.data"
+            fi
+            rm -f "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE" "$SVG_FILE"
         else
             local _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
             echo "Note: perf.data kept for offline re-unwinding: $OUTPUT_DIR/perf.data (${_psize} bytes)"
@@ -3225,13 +3259,18 @@ FLAMEGRAPH_PL_EOF
         echo "  perf_$TS.svg        : interactive flame graph"
         echo "  perf_$TS.script.txt : detailed call stacks (perf script)"
         echo "  perf_$TS.report.txt : per-symbol overhead + call chains (perf report)"
-        echo "  call graph mode     : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+        echo "  call graph mode     : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG}, symbols ${BEST_SYM}%)"
         echo "====================================================================="
     else
         # ---------- default: single SVG only ----------
         local _psize=0
         if [ "$BEST_GOOD" -eq 1 ]; then
-            rm -f "$OUTPUT_DIR/perf.data"; _psize=-1
+            if [ "$KEEP_DATA" -eq 1 ]; then
+                _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
+                echo "Note: perf.data kept (-k): $OUTPUT_DIR/perf.data (${_psize} bytes)"
+            else
+                rm -f "$OUTPUT_DIR/perf.data"; _psize=-1
+            fi
         else
             _psize=$(stat -c %s "$OUTPUT_DIR/perf.data" 2>/dev/null || echo 0)
             echo "Note: perf.data kept for offline re-unwinding: $OUTPUT_DIR/perf.data (${_psize} bytes)"
@@ -3239,7 +3278,7 @@ FLAMEGRAPH_PL_EOF
         rm -f "$OUTPUT_DIR/perf.unfolded" "$OUTPUT_DIR/perf.folded" "$SCRIPT_FILE" "$REPORT_FILE"
         echo "====================================================================="
         echo "Flame graph generated at $SVG_FILE"
-        echo "  call graph mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG})"
+        echo "  call graph mode : $BEST_MODE (coverage ${BEST_COV}%, avg depth ${BEST_AVG}, symbols ${BEST_SYM}%)"
         echo "====================================================================="
     fi
     return 0
