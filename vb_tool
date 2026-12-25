@@ -3838,6 +3838,7 @@ run_tidwatch() {
                [ "$OPTARG" -ge 1 ] || { echo "Error: -i must be >= 1" >&2; return 2; }
                interval="$OPTARG" ;;
             d) case "$OPTARG" in ''|*[!0-9]*) echo "Error: -d expects seconds (positive integer)" >&2; return 2;; esac
+               [ "$OPTARG" -ge 1 ] || { echo "Error: -d must be >= 1" >&2; return 2; }
                duration="$OPTARG" ;;
             o) outfile="$OPTARG" ;;
             h) tidwatch_help; return 0 ;;
@@ -3865,6 +3866,8 @@ run_tidwatch() {
         return 1
     fi
     local have_stack=1
+    # optional parallel perf sched_switch recorder for short D transitions
+    local perf_ok=0 perf_data="" perf_pid="" perf_sw=0 perf_d=0 perf_r=0 perf_s=0 perf_o=0 perf_dmax=0 perf_parsed=0
 
     # ---- live counters for the end-of-run verdict ----
     declare -A ST_N=() WC_N=() CLS_N=()
@@ -3889,14 +3892,68 @@ run_tidwatch() {
     # tick 频率: 不同架构可能非 100(ia64/部分 arm 为 1000), 从 getconf 取
     local _tw_clk; _tw_clk=$(getconf CLK_TCK 2>/dev/null); case "$_tw_clk" in ''|*[!0-9]*) _tw_clk=100;; esac
 
+    tw_stop_perf() {
+        if [ -n "${perf_pid:-}" ]; then
+            kill -INT "$perf_pid" 2>/dev/null || true
+            wait "$perf_pid" 2>/dev/null || true
+            perf_pid=""
+        fi
+    }
+    tw_perf_count() {
+        [ "$perf_ok" = "1" ] || return 0
+        [ "$perf_parsed" = "1" ] && return 0
+        perf_parsed=1
+        [ -s "$perf_data" ] || return 0
+        local out
+        out=$(perf script -i "$perf_data" 2>/dev/null | awk -v t="$tid" '
+            /sched:sched_switch:/ {
+                # exact prev-task parse: sched:sched_switch: comm:pid [prio] STATE ==> next...
+                e = $0
+                sub(/^.*sched:sched_switch: /, "", e)
+                n = split(e, a)
+                if (n < 4 || a[4] != "==>") next
+                tok = a[1]
+                pos = 0
+                for (i = 1; i <= length(tok); i++) if (substr(tok, i, 1) == ":") pos = i
+                if (pos == 0 || substr(tok, pos + 1) != t) next
+                sw++
+                sec = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "sched:sched_switch:") {
+                        if (i >= 2) {
+                            tkn = $(i-1); sub(/:$/, "", tkn); split(tkn, tt, "."); sec = tt[1] + 0
+                        }
+                        break
+                    }
+                }
+                st = a[3]
+                if (st ~ /D/) { d++; if (sec > 0) dsec[sec]++ }
+                else if (st == "R") r++
+                else if (st == "S") s++
+                else o++
+            }
+            END {
+                maxd = 0
+                for (k in dsec) if (dsec[k] > maxd) maxd = dsec[k]
+                printf "%d %d %d %d %d %d\n", sw+0, d+0, r+0, s+0, o+0, maxd+0
+            }
+        ')
+        if [ -n "$out" ]; then
+            read -r perf_sw perf_d perf_r perf_s perf_o perf_dmax <<< "$out"
+        fi
+    }
+    tw_cleanup_perf() {
+        [ -n "${perf_data:-}" ] || return 0
+        rm -f "$perf_data" "$perf_data.script" "${perf_data%.data}.script" 2>/dev/null || true
+    }
     tw_summary() {
         local rc=$?
         trap - INT TERM
         echo ""
-        echo "================ tidwatch summary ($total samples, ${SECONDS:-$dur_start}s) ================"
+        echo "================ tidwatch summary ($total samples, elapsed=$((SECONDS - dur_start))s) ================"
         local k
         for k in "${!ST_N[@]}"; do
-            printf "  %-12s %6d  (%s%%)\n" "$k" "${ST_N[$k]}" "$(awk "BEGIN{printf \"%.1f\", ${ST_N[$k]}*100/($total+1)}")"
+            printf "  %-12s %6d  (%s%%)\n" "$k" "${ST_N[$k]}" "$(awk -v n="${ST_N[$k]}" -v t="$total" 'BEGIN{if(t>0)printf "%.1f", n*100/t; else print "0.0"}')"
         done
         if [ ${#WC_N[@]} -gt 0 ]; then
             echo "  top wchan:"
@@ -3923,10 +3980,10 @@ run_tidwatch() {
                 -v dn="${ST_N[D]:-0}" -v i="$interval" -v n="$total" -v tid="$tid" \
                 -v hd="${have_delay:-0}" -v bc0="${dly_c0:-0}" -v bc1="${dly_c1:-0}" \
                 -v bt0="${dly_t0:-0}" -v bt1="${dly_t1:-0}" 'BEGIN{
-                win=n*i; if(win<=0)win=1;
+                win=(n>1 ? (n-1)*i : i); if(win<=0)win=1;
                 dr=r1-r0; dw=w1-w0; dsr=s1-s0; dsw=c1-c0;
                 if(dr<0)dr=0; if(dw<0)dw=0; if(dsr<0)dsr=0; if(dsw<0)dsw=0;
-                printf "  IO (/proc/%s/io, %ds window):\n", tid, win;
+                printf "  IO:\n";
                 printf "    read : %9.1f MB total, %7.2f MB/s, %5d reads/s\n", dr/1048576, dr/1048576/win, dsr/win;
                 printf "    write: %9.1f MB total, %7.2f MB/s, %5d writes/s\n", dw/1048576, dw/1048576/win, dsw/win;
                 real=0;
@@ -3943,6 +4000,17 @@ run_tidwatch() {
                     printf "    est. wait per read: %.2f ms  (D time %.1fs / %d read calls; delayacct off or no block-IO waits)\n", dsec*1000/dsr, dsec, dsr;
                 }
             }'
+        fi
+        if [ "$perf_ok" = "1" ]; then
+            if [ -s "$perf_data" ] && [ "$perf_parsed" = "1" ]; then
+                elapsed=${SECONDS:-0}; elapsed=$((elapsed - dur_start)); [ "$elapsed" -le 0 ] && elapsed=$duration
+                awk -v sw="$perf_sw" -v dc="$perf_d" -v rr="$perf_r" -v ss="$perf_s" -v oo="$perf_o" -v dm="$perf_dmax" -v el="$elapsed" 'BEGIN{printf "  perf sched_switch: recorded=%d (R=%d S=%d D=%d other=%d), D transitions=%d (%.1f/s), peak D=%d/s, D share=%.1f%%\n", sw, rr, ss, dc, oo, dc, (el>0?dc/el:0), dm, (sw>0?dc*100/sw:0)}' 
+                echo "    (D transitions from perf sched_switch prev_state; duration distribution requires -a/perf sched)"
+            else
+                echo "  perf sched_switch: no data (perf unavailable or record failed): $perf_data"
+            fi
+        else
+            echo "  perf sched_switch: skipped (perf not found)"
         fi
         echo "  D samples: active(vcsw moving)=$active_total frozen(vcsw still)=$frozen_total"
         [ "$d_run_max" -gt 0 ] && echo "  longest consecutive D run: ${d_run_max}s (start $d_run_max_start, frozen=$d_run_max_frozen)"
@@ -3986,13 +4054,24 @@ run_tidwatch() {
             fi
         fi
         [ "$gone" = "1" ] && echo "  thread exited during watch (TID-GONE recorded)"
-        echo "  log file: $outfile"
         return $rc
     }
-    # (summary 的每行双写通过下面包装实现)
-    trap 'tw_summary 2>&1 | tee -a "$outfile" >/dev/null; tw_summary; exit 0' INT TERM
+    # optional parallel perf sched_switch recorder: counts short D transitions
+    # that 1s state sampling would miss (perf absent/failing is non-fatal)
+    if [ "$duration" -gt 0 ] && command -v perf >/dev/null 2>&1; then
+        perf_data="${outfile%.log}.perf.data"
+        if [ ! -e "$perf_data" ]; then
+            perf record -e sched:sched_switch -t "$tid" -o "$perf_data" -- sleep "$duration" >/dev/null 2>&1 &
+            perf_pid=$!
+            perf_ok=1
+        fi
+    fi
 
-    echo "# tidwatch TID=$tid interval=${interval}s duration=${duration}s stack=$have_stack out=$outfile start=$(date +'%F %T')"
+    # (summary 的每行双写通过下面包装实现)
+    trap 'tw_stop_perf; tw_perf_count; tw_summary >> "$outfile" 2>&1; echo "tidwatch: interrupted, output: $outfile"; tw_cleanup_perf; exit 0' INT TERM
+
+    printf '# tidwatch TID=%s interval=%ss duration=%ss stack=%s out=%s start=%s\n' "$tid" "$interval" "$duration" "$have_stack" "$outfile" "$(date +'%F %T')" >> "$outfile"
+    printf 'tidwatch: started TID=%s interval=%ss duration=%ss, output: %s\n' "$tid" "$interval" "$duration" "$outfile"
     while :; do
         if [ ! -d "/proc/$tid" ]; then
             echo "$(date +'%F %T.%N' | cut -c1-21) TID-GONE"
@@ -4022,7 +4101,7 @@ run_tidwatch() {
                 p_rb=$rb; p_wb=$wb; p_sr=$sr; p_sw=$sw
             fi
         elif [ "$io_hinted" = "0" ]; then
-            echo "---- /proc/$tid/io unreadable (io accounting off?) -- no io rates in summary" | tee -a "$outfile"
+            echo "---- /proc/$tid/io unreadable (io accounting off?) -- no io rates in summary" >> "$outfile"
             io_hinted=1
         fi
         # ★delay accounting 采样: blkio 行 = (等待次数, 累计纳秒), 真值非 est
@@ -4084,7 +4163,7 @@ run_tidwatch() {
             else
                 d_active=$((d_active+1)); active_total=$((active_total+1))
             fi
-            if [ $((d_run * interval)) -ge $((d_run_max * interval)) ]; then
+            if [ "$d_run" -gt "$d_run_max" ] || { [ "$d_run" -eq "$d_run_max" ] && [ "$d_frozen" -gt "$d_run_max_frozen" ]; }; then
                 d_run_max=$d_run; d_run_max_frozen=$d_frozen
                 d_run_max_start=$(date -d "@$(( $(date +%s) - d_run * interval ))" +'%T' 2>/dev/null)
             fi
@@ -4098,8 +4177,9 @@ run_tidwatch() {
         if [ "$have_stack" = "1" ] && stack=$(cat "/proc/$tid/stack" 2>/dev/null) && [ -n "$stack" ]; then
             key=$(printf '%s|%s|%s' "$st" "$wc" "$stack" | cksum | cut -d' ' -f1)
         else
-            if [ "$have_stack" = "0" ] && [ "$stack_hinted" = "0" ]; then
-                echo "---- stack UNREADABLE (need root)" | tee -a "$outfile"; stack_hinted=1
+            if [ "$have_stack" = "1" ]; then have_stack=0; fi
+            if [ "$stack_hinted" = "0" ]; then
+                echo "---- stack UNREADABLE (need root or thread exited/running)" >> "$outfile"; stack_hinted=1
             fi
             key=$(printf '%s|%s' "$st" "$wc" | cksum | cut -d' ' -f1)
         fi
@@ -4109,23 +4189,27 @@ run_tidwatch() {
                 CLS_N[$cls]=$(( ${CLS_N[$cls]:-0} + 1 ))
             fi
         fi
+        local sample_line
+        sample_line="$ts $comm state=$st wchan=$wc_show vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col}"
         if [ "$key" = "$prev_key" ]; then
             same=$((same+1))
-            echo "$ts $comm state=$st wchan=$wc_show vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col} [same x$same]"
+            printf '%s [same x%d]\n' "$sample_line" "$same" >> "$outfile"
         else
             prev_key=$key; same=0
-            echo "$ts $comm state=$st wchan=$wc_show vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col}"
+            printf '%s\n' "$sample_line" >> "$outfile"
             if [ -n "$stack" ]; then
-                { echo "---- stack [class=${cls:-unknown}]:"; printf '%s\n' "$stack"; } | tee -a "$outfile"
+                { printf -- '---- stack [class=%s]:\n' "${cls:-unknown}"; printf '%s\n' "$stack"; } >> "$outfile"
             fi
         fi
-        [ -n "$outfile" ] && printf '%s\n' "$ts $comm state=$st wchan=$wc_show vcsw=${vc:-?} ivcsw=${nv:-?} cpu=$cpu cpu%=$cpu_pct${io_col}" >> "$outfile"
 
         [ "$duration" -gt 0 ] && [ "$SECONDS" -ge "$((dur_start + duration))" ] && break
         sleep "$interval"
     done
-    tw_summary 2>&1 | tee -a "$outfile" >/dev/null
-    tw_summary
+    tw_stop_perf
+    tw_perf_count
+    tw_summary >> "$outfile" 2>&1
+    printf 'tidwatch: completed, output: %s\n' "$outfile"
+    tw_cleanup_perf
     return 0
 }
 
