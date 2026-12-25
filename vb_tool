@@ -52,7 +52,7 @@ show_help() {
     echo "  priv            display privileges for users/tables/databases/schemas"
     echo "  recover_table   recover table data by ctid scan (skip corrupted rows)"
     echo "  se              show-event knowledge base: wait event cause/fix (oerr style)"
-    echo "  sqlpatch        SQL PATCH: create|enable|disable|drop -d <db> -s <unique_sql_id> -h <hint|@file>"
+    echo "  sqlpatch        SQL PATCH: create|abort|enable|disable|drop -d <db> -s <unique_sql_id> [-h <hint|@file|desc>]"
     echo "  redo            analyze redo/WAL log generation"
     echo "  relxlog         analyze WAL records for relations"
     echo "  repl            display streaming replication lag"
@@ -117,7 +117,7 @@ show_list() {
     echo "  priv            display privileges for users/tables/databases/schemas"
     echo "  recover_table   recover table data by ctid scan (skip corrupted rows)"
     echo "  se              show-event knowledge base: wait event cause/fix (oerr style)"
-    echo "  sqlpatch        SQL PATCH: create|enable|disable|drop -d <db> -s <unique_sql_id> -h <hint|@file>"
+    echo "  sqlpatch        SQL PATCH: create|abort|enable|disable|drop -d <db> -s <unique_sql_id> [-h <hint|@file|desc>]"
     echo "  redo            analyze redo/WAL log generation"
     echo "  relxlog         analyze WAL records for relations"
     echo "  repl            display streaming replication lag"
@@ -34435,11 +34435,12 @@ _vtop_suspend() {
 
 sqlpatch_help() {
     cat <<'SPH'
-Usage: vb_tool sqlpatch create|enable|disable|drop -d <db_name> -s <unique_sql_id> [-h <hint_string>]
+Usage: vb_tool sqlpatch create|abort|enable|disable|drop -d <db_name> -s <unique_sql_id> [-h <hint_string>]
 
   -d  database name (required: gs_sql_patch is per-database)
   -s  unique_sql_id the patch anchors on
-  -h  hint, create only. Three forms:
+  -h  hint for 'create'; optional description for 'abort' (default:
+      "abort sql patch by vb_tool"). For create, three forms:
       bare:    set(query_dop 1) / set(rewrite_rule 'magicset,predpushnormal')
       wrapped: '/*+ ... */' (the wrapper is stripped automatically)
       file:    @/path/file -- put exactly the hint lines you want into a file
@@ -34462,9 +34463,9 @@ SPH
 run_sqlpatch() {
     local act="${1:-}"
     case "$act" in
-    create|enable|disable|drop) ;;
+    create|abort|enable|disable|drop) ;;
     *)
-        echo "Error: sqlpatch action must be create|enable|disable|drop" >&2
+        echo "Error: sqlpatch action must be create|abort|enable|disable|drop" >&2
         sqlpatch_help
         return 2
         ;;
@@ -34488,6 +34489,9 @@ run_sqlpatch() {
     case "$uid" in ''|*[!0-9]*) echo "Error: -s expects a numeric unique_sql_id" >&2; return 2;; esac
     if [ "$act" = create ] && [ -z "$hint" ]; then
         echo "Error: create needs -h '<hint_string>'" >&2; return 2
+    fi
+    if [ "$act" = abort ] && [ -z "$hint" ]; then
+        hint="abort sql patch by vb_tool"
     fi
 
     local name="patch_${uid}"
@@ -34559,6 +34563,16 @@ run_sqlpatch() {
 SELECT dbe_sql_util.create_hint_sql_patch(:'n', :'i'::bigint, :'h', NULL, true) AS created;
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(hint_string, '-') AS hint_string
+FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
+SQLEOF
+    elif [ "$act" = abort ]; then
+        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF'
+\echo '=========================='
+\echo 'create_abort_sql_patch'
+\echo '=========================='
+SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, :'h', true) AS created;
+SELECT patch_name, unique_sql_id, enable, abort, status,
+       coalesce(description, '-') AS description
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
     else
