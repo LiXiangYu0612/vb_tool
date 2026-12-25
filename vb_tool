@@ -34439,8 +34439,7 @@ Usage: vb_tool sqlpatch create|abort|enable|disable|drop -d <db_name> -s <unique
 
   -d  database name (required: gs_sql_patch is per-database)
   -s  unique_sql_id the patch anchors on
-  -h  hint for 'create'; optional description for 'abort' (default:
-      "abort sql patch by vb_tool"). For create, three forms:
+  -h  hint, create only. Three forms:
       bare:    set(query_dop 1) / set(rewrite_rule 'magicset,predpushnormal')
       wrapped: '/*+ ... */' (the wrapper is stripped automatically)
       file:    @/path/file -- put exactly the hint lines you want into a file
@@ -34452,7 +34451,8 @@ Usage: vb_tool sqlpatch create|abort|enable|disable|drop -d <db_name> -s <unique
                (comma/space-containing bare value -- grammatically
                impossible on purpose), the tool re-quotes it automatically.
 
-  Patch name is always derived: patch_<unique_sql_id>
+  Patch name is derived: create -> patch_<unique_sql_id>;
+  abort -> patch_abort_<unique_sql_id>.
 SPH
 }
 
@@ -34490,11 +34490,21 @@ run_sqlpatch() {
     if [ "$act" = create ] && [ -z "$hint" ]; then
         echo "Error: create needs -h '<hint_string>'" >&2; return 2
     fi
-    if [ "$act" = abort ] && [ -z "$hint" ]; then
-        hint="abort sql patch by vb_tool"
+    if [ "$act" = abort ] && [ -n "$hint" ]; then
+        echo "Error: -h is only valid for create (abort takes no hint/description)" >&2; return 2
     fi
 
     local name="patch_${uid}"
+    if [ "$act" = abort ]; then
+        name="patch_abort_${uid}"
+    fi
+    # enable/disable/drop resolve the actual patch name from the catalog so
+    # they work for both patch_<id> (hint) and patch_abort_<id> (abort).
+    if [ "$act" = enable ] || [ "$act" = disable ] || [ "$act" = drop ]; then
+        local found
+        found=$(psql -d "$db" -Atqc "SELECT patch_name FROM gs_sql_patch WHERE unique_sql_id = ${uid}::bigint LIMIT 1" 2>/dev/null | head -1 | tr -d '[:space:]')
+        [ -n "$found" ] && name="$found"
+    fi
     # Hint normalization (create only): the engine wants the BARE hint text.
     #  1. -h @file: read the hint from a file -- EXPLAIN (OUTLINE) output can
     #     be cp'd straight in (double quotes like @"SEL$1" never survive shell
@@ -34570,7 +34580,7 @@ SQLEOF
 \echo '=========================='
 \echo 'create_abort_sql_patch'
 \echo '=========================='
-SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, :'h', true) AS created;
+SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, NULL, true) AS created;
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(description, '-') AS description
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
