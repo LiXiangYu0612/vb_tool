@@ -34452,7 +34452,8 @@ Usage: vb_tool sqlpatch create|abort|enable|disable|drop -d <db_name> -s <unique
                impossible on purpose), the tool re-quotes it automatically.
 
   Patch name is derived: create -> patch_<unique_sql_id>;
-  abort -> patch_abort_<unique_sql_id>.
+  abort -> patch_abort_<unique_sql_id> (description is fixed to
+  "abort sql patch by vb_tool"; -h is not used for abort).
 SPH
 }
 
@@ -34576,11 +34577,11 @@ SELECT patch_name, unique_sql_id, enable, abort, status,
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
     elif [ "$act" = abort ]; then
-        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF'
+        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" <<'SQLEOF'
 \echo '=========================='
 \echo 'create_abort_sql_patch'
 \echo '=========================='
-SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, NULL, true) AS created;
+SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, 'abort sql patch by vb_tool', true) AS created;
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(description, '-') AS description
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
