@@ -1,13 +1,13 @@
 #!/bin/bash
 #--------------------------------------------------------------------------------
 #-- File name:   vb_tool
-#-- Version  ：  v2.6.22
+#-- Version  ：  v2.6.23
 #-- Commit at： 2026-10-11 17:25:00
 #-- Purpose:     Vastbase Script Tool
 #-- Author:      MVS & Second-line Team
 #--------------------------------------------------------------------------------
 set -o pipefail
-export VB_TOOL_VERSION="2.6.22"
+export VB_TOOL_VERSION="2.6.23"
 show_help() {
     echo "Vastbase Script Tool (vb_tool)"
     echo ""
@@ -3551,14 +3551,18 @@ tidwatch_help() {
     echo "    -i: sample interval in seconds (default 1)"
     echo "    -d: stop after N seconds (default 60)"
     echo "    -o: output file (default /tmp/tidwatch_<TID>_<timestamp>.log)"
-    echo "  Output columns: state / wchan / vcsw / ivcsw / cpu=N (last ran on) / cpu%=X.X (single-core)"
-    echo "                  + per-sample THREAD-level io rates from /proc/<tgid>/task/<tid>/io:"
-    echo "    summary adds IO block: read/write MB + MB/s + reads/s,"
-    echo "                  r=MB/s Nrd/s w=MB/s (per thread, not process-wide)"
-    echo "    real IO wait from delay accounting (/proc/<tgid>/task/<tid>/delay, kernel-truth);"
-    echo "    falls back to est. wait per read = D time / read calls when delayacct is off"
+    echo "  Output: the screen prints only the start/completed lines; every sample,"
+    echo "          stack and the summary go to the output file"
+    echo "  Scope: everything is THREAD level (the -t thread only, never its process):"
+    echo "           state / wchan / stack / vcsw / ivcsw / cpu / cpu%"
+    echo "           thread-io r=MB/s Nrd/s w=MB/s   from /proc/<tgid>/task/<tid>/io"
+    echo "         the output header says whether the TID is the process main thread"
+    echo "         or a worker thread of that process"
+    echo "  Summary: state histogram, top wchan, wait class, thread IO (read/write MB,"
+    echo "           MB/s, reads/s), perf sched_switch D transitions, verdict"
+    echo "           thread IO wait comes from delay accounting when the kernel has it,"
+    echo "           else est. wait per read = sampled D time / read calls"
     echo "  Notes:"
-    echo "    every line is also appended to the output file; live output goes to stdout"
     echo "    MUST run as root: sudo vb_tool tidwatch ... (kernel stack access)"
     echo "    host-side only, DB not touched"
     echo "    wchan=0 is shown as n/a (kernel get_wchan unavailable/restricted);"
@@ -4015,7 +4019,7 @@ run_tidwatch() {
                 win=(n>1 ? (n-1)*i : i); if(win<=0)win=1;
                 dr=r1-r0; dw=w1-w0; dsr=s1-s0; dsw=c1-c0;
                 if(dr<0)dr=0; if(dw<0)dw=0; if(dsr<0)dsr=0; if(dsw<0)dsw=0;
-                printf "  IO:\n";
+                printf "  thread IO (/proc/<tgid>/task/<tid>/io, this thread only):\n";
                 printf "    read : %9.1f MB total, %7.2f MB/s, %5d reads/s\n", dr/1048576, dr/1048576/win, dsr/win;
                 printf "    write: %9.1f MB total, %7.2f MB/s, %5d writes/s\n", dw/1048576, dw/1048576/win, dsw/win;
                 real=0;
@@ -4023,13 +4027,13 @@ run_tidwatch() {
                     dc=bc1-bc0; dt=(bt1-bt0)/1e9;
                     if(dc<0)dc=0; if(dt<0)dt=0;
                     if(dc>0){
-                        printf "    real IO wait: %.2fs total, avg %.2f ms/wait (%d block-IO waits, delay acct)\n", dt, dt*1000/dc, dc;
+                        printf "    thread IO wait: %.2fs total, avg %.2f ms/wait (%d block-IO waits, delay acct)\n", dt, dt*1000/dc, dc;
                         real=1;
                     }
                 }
                 if(!real && dsr>0 && dn>0){
                     dsec=dn*i;
-                    printf "    est. wait per read: %.2f ms  (D time %.1fs / %d read calls; delayacct off or no block-IO waits)\n", dsec*1000/dsr, dsec, dsr;
+                    printf "    est. wait per read: %.2f ms  (sampled D time %.1fs / %d read calls; delayacct off or no block-IO waits)\n", dsec*1000/dsr, dsec, dsr;
                 }
             }'
         fi
@@ -4103,6 +4107,9 @@ run_tidwatch() {
     trap 'tw_stop_perf; tw_perf_count; tw_summary >> "$outfile" 2>&1; echo "tidwatch: interrupted, output: $outfile"; tw_cleanup_perf; exit 0' INT TERM
 
     printf '# tidwatch TID=%s interval=%ss duration=%ss stack=%s out=%s start=%s\n' "$tid" "$interval" "$duration" "$have_stack" "$outfile" "$(date +'%F %T')" >> "$outfile"
+    # 标明观测对象是线程还是进程: -t 收的是 TID; TID==TGID 即进程主线程, 其余是该进程里的一个线程
+    printf '# target: thread %s of process %s (%s); every counter below is for this thread only\n' \
+        "$tid" "$tgid" "$([ "$tid" = "$tgid" ] && echo 'the process main thread' || echo 'a worker thread, not the whole process')" >> "$outfile"
     printf 'tidwatch: started TID=%s interval=%ss duration=%ss, output: %s\n' "$tid" "$interval" "$duration" "$outfile"
     while :; do
         if [ ! -d "$tdir" ]; then
@@ -4128,7 +4135,7 @@ run_tidwatch() {
                         -v w1="$wb" -v w0="$p_wb" -v i="$interval" 'BEGIN{
                         dr=r1-r0; dw=w1-w0; ds=s1-s0;
                         if(dr<0)dr=0; if(dw<0)dw=0; if(ds<0)ds=0;
-                        printf " r=%.1fMB/s %drd/s w=%.1fMB/s", dr/i/1048576, ds/i, dw/i/1048576}')
+                        printf " thread-io r=%.1fMB/s %drd/s w=%.1fMB/s", dr/i/1048576, ds/i, dw/i/1048576}')
                 fi
                 p_rb=$rb; p_wb=$wb; p_sr=$sr; p_sw=$sw
             fi

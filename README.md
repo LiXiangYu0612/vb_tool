@@ -110,6 +110,7 @@ vb_tool list
 
 | 版本 | 日期 | 要点 |
 |------|------|------|
+| v2.6.23 | 2026-12-28 | tidwatch 标明线程/进程口径：输出文件头写明观测对象是进程主线程还是某个工作线程（`# target: thread <TID> of process <TGID> (...)`）；每行 I/O 列改名 `thread-io r=… w=…`，summary 的 `IO:` 改为 `thread IO (/proc/<tgid>/task/<tid>/io, this thread only)`，与 v2.6.21 之前的进程级汇总日志可区分；帮助按当前实际输出重写。 |
 | v2.6.22 | 2026-12-28 | analyze_log_v2 内嵌脚本更新（v24.1 修订）：`-j/--jobs` 默认值由“自动（CPU 一半、至少 4）”改为 **默认 1 不并行**，并支持 `-j auto`（CPU 核数一半，向上取整至少 1）；`--sqlhc-workers`/`--aggregate-workers` 未指定时沿用 `-j`；参数解析函数集中前置；帮助同步更新。 |
 | v2.6.21 | 2026-12-28 | tidwatch 修复线程级 I/O 口径：`/proc/<tid>/io` 是线程组共享的进程级汇总（同进程所有线程读数相同），改读 `/proc/<tgid>/task/<tid>/io`，`r=`/`w=`/`rd/s` 与 summary 的 IO 现在是该线程自己的数据；status/wchan/stack/comm/delay 同步走 task 路径。 |
 | v2.6.20 | 2026-12-27 | analyze_log_v2 内嵌脚本升级 v23.0 → v24.1：新增 `--sqlhc-workers`、`--aggregate-workers`、`--worker-tasks`、`--progress-interval`、`--no-db-probe`（离线模式）、`--no-special-events`、`--sqlhc-download gzip\|plain`、`--payload-decode eager\|lazy`、`--payload-decompress pako\|native`、`--detail-dom full\|paged`、`--random-sampling block\|byte`、`--no-static-minify`；帮助同步更新。 |
