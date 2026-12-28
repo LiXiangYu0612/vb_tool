@@ -1,13 +1,13 @@
 #!/bin/bash
 #--------------------------------------------------------------------------------
 #-- File name:   vb_tool
-#-- Version  ：  v2.6.20
+#-- Version  ：  v2.6.21
 #-- Commit at： 2026-10-11 17:25:00
 #-- Purpose:     Vastbase Script Tool
 #-- Author:      MVS & Second-line Team
 #--------------------------------------------------------------------------------
 set -o pipefail
-export VB_TOOL_VERSION="2.6.20"
+export VB_TOOL_VERSION="2.6.21"
 show_help() {
     echo "Vastbase Script Tool (vb_tool)"
     echo ""
@@ -3550,9 +3550,10 @@ tidwatch_help() {
     echo "    -d: stop after N seconds (default 60)"
     echo "    -o: output file (default /tmp/tidwatch_<TID>_<timestamp>.log)"
     echo "  Output columns: state / wchan / vcsw / ivcsw / cpu=N (last ran on) / cpu%=X.X (single-core)"
-    echo "                  + per-sample io rates from /proc/<tid>/io: r=MB/s Nrd/s w=MB/s"
+    echo "                  + per-sample THREAD-level io rates from /proc/<tgid>/task/<tid>/io:"
     echo "    summary adds IO block: read/write MB + MB/s + reads/s,"
-    echo "    real IO wait from delay accounting (/proc/<tid>/delay, kernel-truth);"
+    echo "                  r=MB/s Nrd/s w=MB/s (per thread, not process-wide)"
+    echo "    real IO wait from delay accounting (/proc/<tgid>/task/<tid>/delay, kernel-truth);"
     echo "    falls back to est. wait per read = D time / read calls when delayacct is off"
     echo "  Notes:"
     echo "    every line is also appended to the output file; live output goes to stdout"
@@ -3873,6 +3874,12 @@ run_tidwatch() {
     [ -n "$tid" ] || { echo "Error: -t <TID> is required" >&2; tidwatch_help; return 2; }
     case "$tid" in ''|*[!0-9]*) echo "Error: TID must be numeric" >&2; return 2;; esac
     [ -d "/proc/$tid" ] || { echo "Error: /proc/$tid not found (thread exited? TID is not PID)" >&2; return 1; }
+    # ★线程级 I/O 必须走 /proc/<tgid>/task/<tid>/io: /proc/<tid>/io 是线程组共享的
+    #   signal->ioacct 汇总(同进程所有线程读数相同, 204 实测), task/ 路径才是该线程
+    #   自己的 task->ioac。与 CPU 统计读 task/<tid>/stat 同理。
+    local tgid; tgid=$(awk '/^Tgid:/{print $2}' "/proc/$tid/status" 2>/dev/null)
+    case "$tgid" in ''|*[!0-9]*) tgid=$tid;; esac
+    local tdir="/proc/$tgid/task/$tid"
     # 输出文件固定落 /tmp(用户令 2026-11-27), -o 可改路径
     # ★root 写 /tmp 的加固: 随机后缀(防预置符号链接) + 已存在即拒绝(防链接追写)
     #   + umask 077/600(内核栈含内核地址, 不给其他用户读)
@@ -3902,12 +3909,12 @@ run_tidwatch() {
     local frozen_total=0 active_total=0
     local comm_all dur_start=$SECONDS
     local _tw_prev_ticks="" _tw_prev_ns="" _tw_cpu_sum=0 _tw_cpu_n=0
-    # ★IO 计数自动采集(2026-12-01): /proc/<tid>/io 四字段逐拍记录,
+    # ★IO 计数自动采集(2026-12-01): /proc/<tgid>/task/<tid>/io 四字段逐拍记录,
     #   摘要首末差分算吞吐; 单次读等待 = D 总时长 ÷ Δsyscr (自动闭环免手工补采)
     local have_io="" io_hinted=0
     local io_rb0="" io_wb0="" io_sr0="" io_sw0=""
     local io_rb1="" io_wb1="" io_sr1="" io_sw1=""
-    # ★delay accounting 真值通道: /proc/<tid>/delay 的 blkio 行(次数 纳秒累计),
+    # ★delay accounting 真值通道: /proc/<tgid>/task/<tid>/delay 的 blkio 行(次数 纳秒累计),
     #   内核 io_schedule 逐笔记的真实块 IO 等待; 老内核(3.10)默认不开
     #   (需 delayacct 启动参数), 全 0 时摘要降级 est 并标注
     local have_delay="" delay_hinted=0
@@ -4096,19 +4103,19 @@ run_tidwatch() {
     printf '# tidwatch TID=%s interval=%ss duration=%ss stack=%s out=%s start=%s\n' "$tid" "$interval" "$duration" "$have_stack" "$outfile" "$(date +'%F %T')" >> "$outfile"
     printf 'tidwatch: started TID=%s interval=%ss duration=%ss, output: %s\n' "$tid" "$interval" "$duration" "$outfile"
     while :; do
-        if [ ! -d "/proc/$tid" ]; then
+        if [ ! -d "$tdir" ]; then
             echo "$(date +'%F %T.%N' | cut -c1-21) TID-GONE"
             gone=1; break
         fi
         local ts st wc wc_show vc nv comm stack key cls p_rb p_wb p_sr p_sw
         ts=$(date +'%F %T.%N' | cut -c1-21)
-        st=$(awk '/^State:/{print $2" "$3}' "/proc/$tid/status" 2>/dev/null)
-        vc=$(awk '/^voluntary_ctxt_switches/{print $2}' "/proc/$tid/status" 2>/dev/null)
-        nv=$(awk '/^nonvoluntary_ctxt_switches/{print $2}' "/proc/$tid/status" 2>/dev/null)
-        # ★/proc/<tid>/io: read_bytes/write_bytes/syscr/syscw 逐拍采集(root 下必然可读);
-        #   读不到提示一次, io 统计整体降级, 不影响状态判定
+        st=$(awk '/^State:/{print $2" "$3}' "$tdir/status" 2>/dev/null)
+        vc=$(awk '/^voluntary_ctxt_switches/{print $2}' "$tdir/status" 2>/dev/null)
+        nv=$(awk '/^nonvoluntary_ctxt_switches/{print $2}' "$tdir/status" 2>/dev/null)
+        # ★线程级 I/O: /proc/<tgid>/task/<tid>/io 的 read_bytes/write_bytes/syscr/syscw
+        #   逐拍采集; 读不到提示一次, io 统计整体降级, 不影响状态判定
         local rb wb sr sw io_col="" io_line
-        io_line=$(cat "/proc/$tid/io" 2>/dev/null)
+        io_line=$(cat "$tdir/io" 2>/dev/null)
         if [ -n "$io_line" ]; then
             read -r rb wb sr sw <<< "$(awk -F': +' '/^read_bytes/{a=$2}/^write_bytes/{b=$2}/^syscr/{c=$2}/^syscw/{d=$2}END{print a,b,c,d}' <<< "$io_line")"
             if [ -n "$rb" ]; then
@@ -4124,13 +4131,13 @@ run_tidwatch() {
                 p_rb=$rb; p_wb=$wb; p_sr=$sr; p_sw=$sw
             fi
         elif [ "$io_hinted" = "0" ]; then
-            echo "---- /proc/$tid/io unreadable (io accounting off?) -- no io rates in summary" >> "$outfile"
+            echo "---- $tdir/io unreadable (io accounting off?) -- no io rates in summary" >> "$outfile"
             io_hinted=1
         fi
         # ★delay accounting 采样: blkio 行 = (等待次数, 累计纳秒), 真值非 est
-        if [ -r "/proc/$tid/delay" ]; then
+        if [ -r "$tdir/delay" ]; then
             local dline
-            dline=$(awk '/^blkio/{print $2, $3; exit}' "/proc/$tid/delay" 2>/dev/null)
+            dline=$(awk '/^blkio/{print $2, $3; exit}' "$tdir/delay" 2>/dev/null)
             if [ -n "$dline" ]; then
                 if [ -z "$have_delay" ]; then read -r dly_c0 dly_t0 <<< "$dline"; have_delay=1; fi
                 read -r dly_c1 dly_t1 <<< "$dline"
@@ -4138,9 +4145,9 @@ run_tidwatch() {
         elif [ "$delay_hinted" = "0" ]; then
             delay_hinted=1   # 内核无 /proc/pid/delay(极老/精简配置), 静默降级 est
         fi
-        wc=$(cat "/proc/$tid/wchan" 2>/dev/null)
+        wc=$(cat "$tdir/wchan" 2>/dev/null)
         wc_show=${wc:-?}; [ "$wc" = "0" ] && wc_show="n/a"
-        comm=$(cat "/proc/$tid/comm" 2>/dev/null)
+        comm=$(cat "$tdir/comm" 2>/dev/null)
         # ★stat: comm 可含空格/括号, 以最后一个 ')' 截断; 其后字段号 = 原字段号-2
         #   (utime=$12 stime=$13 processor=$37); 单核口径 CPU% = (utime+stime 差分)/CLK_TCK/interval
         # ★读 task/<tid>/stat 而非 /proc/<tid>/stat: 后者对线程组 leader 走
@@ -4148,7 +4155,7 @@ run_tidwatch() {
         #   的 CPU 总和(kernel fs/proc/array.c:565); 本工具是单线程口径, 必须
         #   走 task 路径(proc_tid_stat, whole=0)。否则 S 状态线程也会显示
         #   100%(进程里别的 worker 在用 CPU)
-        stat_raw=$(cat "/proc/$tid/task/$tid/stat" 2>/dev/null)
+        stat_raw=$(cat "$tdir/stat" 2>/dev/null)
         local cpu="?" cpu_pct="-" ut sp
         if [ -n "$stat_raw" ]; then
             local rest="${stat_raw##*) }"
@@ -4197,7 +4204,7 @@ run_tidwatch() {
 
         # stack: dedup on state|wchan|stack
         stack=""
-        if [ "$have_stack" = "1" ] && stack=$(cat "/proc/$tid/stack" 2>/dev/null) && [ -n "$stack" ]; then
+        if [ "$have_stack" = "1" ] && stack=$(cat "$tdir/stack" 2>/dev/null) && [ -n "$stack" ]; then
             key=$(printf '%s|%s|%s' "$st" "$wc" "$stack" | cksum | cut -d' ' -f1)
         else
             if [ "$have_stack" = "1" ]; then have_stack=0; fi

@@ -110,6 +110,7 @@ vb_tool list
 
 | 版本 | 日期 | 要点 |
 |------|------|------|
+| v2.6.21 | 2026-12-28 | tidwatch 修复线程级 I/O 口径：`/proc/<tid>/io` 是线程组共享的进程级汇总（同进程所有线程读数相同），改读 `/proc/<tgid>/task/<tid>/io`，`r=`/`w=`/`rd/s` 与 summary 的 IO 现在是该线程自己的数据；status/wchan/stack/comm/delay 同步走 task 路径。 |
 | v2.6.20 | 2026-12-27 | analyze_log_v2 内嵌脚本升级 v23.0 → v24.1：新增 `--sqlhc-workers`、`--aggregate-workers`、`--worker-tasks`、`--progress-interval`、`--no-db-probe`（离线模式）、`--no-special-events`、`--sqlhc-download gzip\|plain`、`--payload-decode eager\|lazy`、`--payload-decompress pako\|native`、`--detail-dom full\|paged`、`--random-sampling block\|byte`、`--no-static-minify`；帮助同步更新。 |
 | v2.6.19 | 2026-12-25 | awr 修复：`awr enable -D` 后 datadir 迁移 exclusive flock 泄漏导致 auto-purge 报 `integer expression expected`/空计数；purge 锁释放与计数校验补齐（enable/delete/retention 全路径）；内嵌 iodiag 更新 v1.5.11（capture-incomplete 下 pending 不再虚增 QD、抑制假 Queue depth/backlog 告警；新增 Device-mapper Topology 输出 dm 父子关系）；`sqlpatch` 新增 `abort` 动作（`vb_tool sqlpatch abort -d <db> -s <id>`，补丁名 `patch_abort_<id>`，描述固定 `abort sql patch by vb_tool`，SQL 隔离/应急拦截）；`tidwatch` 修复 D-run frozen 覆盖/百分比分母/`-d 0`/IO 窗口/stack 告警/表头等逻辑问题，新增并发 `perf sched_switch` 统计短 D 次数（R/S/D 分布、D/s、峰值）并仅输出到 output 文件、屏幕只保留开始/完成状态。 |
 | v2.6.18 | 2026-12-22 | flamegraph：默认改回帧指针采集（`perf record -g`，不依赖 `.eh_frame`），默认只输出单个 SVG；新增 `-c` 输出 `svg + script.txt + report.txt` 三件套 tar.gz；修复 `perf script -F` 字段含 `cpu` 在 `-p`/`-t` 下必然失败并静默回退的问题；`-p`/`-t`/`-a` 三选一（指定进程/线程时不再带 `-a`）；自动检查栈质量，帧指针栈不完整时自动换 dwarf 重采，仍低质量则告警并保留 `perf.data`；`se` 模糊匹配少于 50 条时全部列出（原来只列前 25 条）。 |
