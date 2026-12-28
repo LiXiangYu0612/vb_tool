@@ -4118,7 +4118,8 @@ run_tidwatch() {
         fi
         local ts st wc wc_show vc nv comm stack key cls p_rb p_wb p_sr p_sw
         ts=$(date +'%F %T.%N' | cut -c1-21)
-        st=$(awk '/^State:/{print $2" "$3}' "$tdir/status" 2>/dev/null)
+        # full State text, e.g. "D (disk sleep)"; the state code is ${st%% *}
+        st=$(awk '/^State:/{sub(/^State:[ \t]*/,""); print; exit}' "$tdir/status" 2>/dev/null)
         vc=$(awk '/^voluntary_ctxt_switches/{print $2}' "$tdir/status" 2>/dev/null)
         nv=$(awk '/^nonvoluntary_ctxt_switches/{print $2}' "$tdir/status" 2>/dev/null)
         # ★线程级 I/O: /proc/<tgid>/task/<tid>/io 的 read_bytes/write_bytes/syscr/syscw
@@ -4216,7 +4217,9 @@ run_tidwatch() {
         if [ "$have_stack" = "1" ] && stack=$(cat "$tdir/stack" 2>/dev/null) && [ -n "$stack" ]; then
             key=$(printf '%s|%s|%s' "$st" "$wc" "$stack" | cksum | cut -d' ' -f1)
         else
-            if [ "$have_stack" = "1" ]; then have_stack=0; fi
+            # A single failed read (thread momentarily running between the status
+            # read and the stack read) must NOT disable stack capture for the
+            # rest of the run -- retry on the next sample. Warn once only.
             if [ "$stack_hinted" = "0" ]; then
                 echo "---- stack UNREADABLE (need root or thread exited/running)" >> "$outfile"; stack_hinted=1
             fi
