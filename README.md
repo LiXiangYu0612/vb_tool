@@ -110,6 +110,7 @@ vb_tool list
 
 | 版本 | 日期 | 要点 |
 |------|------|------|
+| v2.6.22 | 2026-12-28 | analyze_log_v2 内嵌脚本更新（v24.1 修订）：`-j/--jobs` 默认值由“自动（CPU 一半、至少 4）”改为 **默认 1 不并行**，并支持 `-j auto`（CPU 核数一半，向上取整至少 1）；`--sqlhc-workers`/`--aggregate-workers` 未指定时沿用 `-j`；参数解析函数集中前置；帮助同步更新。 |
 | v2.6.21 | 2026-12-28 | tidwatch 修复线程级 I/O 口径：`/proc/<tid>/io` 是线程组共享的进程级汇总（同进程所有线程读数相同），改读 `/proc/<tgid>/task/<tid>/io`，`r=`/`w=`/`rd/s` 与 summary 的 IO 现在是该线程自己的数据；status/wchan/stack/comm/delay 同步走 task 路径。 |
 | v2.6.20 | 2026-12-27 | analyze_log_v2 内嵌脚本升级 v23.0 → v24.1：新增 `--sqlhc-workers`、`--aggregate-workers`、`--worker-tasks`、`--progress-interval`、`--no-db-probe`（离线模式）、`--no-special-events`、`--sqlhc-download gzip\|plain`、`--payload-decode eager\|lazy`、`--payload-decompress pako\|native`、`--detail-dom full\|paged`、`--random-sampling block\|byte`、`--no-static-minify`；帮助同步更新。 |
 | v2.6.19 | 2026-12-25 | awr 修复：`awr enable -D` 后 datadir 迁移 exclusive flock 泄漏导致 auto-purge 报 `integer expression expected`/空计数；purge 锁释放与计数校验补齐（enable/delete/retention 全路径）；内嵌 iodiag 更新 v1.5.11（capture-incomplete 下 pending 不再虚增 QD、抑制假 Queue depth/backlog 告警；新增 Device-mapper Topology 输出 dm 父子关系）；`sqlpatch` 新增 `abort` 动作（`vb_tool sqlpatch abort -d <db> -s <id>`，补丁名 `patch_abort_<id>`，描述固定 `abort sql patch by vb_tool`，SQL 隔离/应急拦截）；`tidwatch` 修复 D-run frozen 覆盖/百分比分母/`-d 0`/IO 窗口/stack 告警/表头等逻辑问题，新增并发 `perf sched_switch` 统计短 D 次数（R/S/D 分布、D/s、峰值）并仅输出到 output 文件、屏幕只保留开始/完成状态。 |

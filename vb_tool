@@ -1,13 +1,13 @@
 #!/bin/bash
 #--------------------------------------------------------------------------------
 #-- File name:   vb_tool
-#-- Version  ：  v2.6.21
+#-- Version  ：  v2.6.22
 #-- Commit at： 2026-10-11 17:25:00
 #-- Purpose:     Vastbase Script Tool
 #-- Author:      MVS & Second-line Team
 #--------------------------------------------------------------------------------
 set -o pipefail
-export VB_TOOL_VERSION="2.6.21"
+export VB_TOOL_VERSION="2.6.22"
 show_help() {
     echo "Vastbase Script Tool (vb_tool)"
     echo ""
@@ -385,7 +385,7 @@ analyze_log_v2_help() {
     echo "         [-p <prefix>] [-d <days>] [-v] [-m <mode>] [-o <output>]"
     echo "         [--detail top[:N]|all] [--detail-timeout <seconds>]"
     echo "         [--format html|gz] [--include <filter>...] [--exclude <filter>...]"
-    echo "         [-j <N>] [--tempdir <dir>] [--keep-temp] [--max-merge-mb <MB>]"
+    echo "         [-j <N|auto>] [--tempdir <dir>] [--keep-temp] [--max-merge-mb <MB>]"
     echo "         [--fast [full|random]] [--sample-windows <N>]"
     echo "         [--sqlhc-workers <N>] [--aggregate-workers <N>] [--worker-tasks <N>]"
     echo "         [--progress-interval <SEC>] [--no-db-probe] [--no-special-events]"
@@ -414,7 +414,8 @@ analyze_log_v2_help() {
     echo "         all    - all slow SQL"
     echo "         if omitted, no wait event query is performed"
     echo "    --detail-timeout: per-batch psql timeout in seconds for --detail (default: 120)"
-    echo "    -j/--jobs: 并行解析 worker 进程数 (default: 4, range: 1..16); 所有并发度均使用流式缓存聚合"
+    echo "    -j/--jobs: 并行解析 worker 数, N 或 auto (default: 1 不并行; auto = CPU 核数的一半,"
+    echo "         向上取整至少 1); --sqlhc-workers/--aggregate-workers 未指定时沿用 -j"
     echo "    --tempdir: 临时文件目录 (default: /tmp; 子目录 <tempdir>/analyze_log_v22/<params_fp>/)"
     echo "    --keep-temp: 正常结束后保留临时文件 (默认清理; 异常终止时无论是否设置都保留)"
     echo "    --max-merge-mb: 流式聚合 PSS 峰值告警阈值 MB (default: 500; PSS 不可用回退 RSS; 超过告警不中止)"
@@ -461,6 +462,7 @@ analyze_log_v2_help() {
     echo "    vb_tool analyze_log_v2 -f /path/to/log.log --no-db-probe"
     echo "    vb_tool analyze_log_v2 -f /path/to/log.log --payload-decode lazy --payload-decompress native --detail-dom paged"
     echo "    vb_tool analyze_log_v2 -f /path/to/log.log --fast random --random-sampling byte --sample-windows 4"
+    echo "    vb_tool analyze_log_v2 -f /path/to/big.log -j auto"
     echo "    vb_tool analyze_log_v2 --days 30"
     echo "    vb_tool analyze_log_v2 -v"
     echo "    vb_tool analyze_log_v2 -f /path/to/log.log -m query"
@@ -13322,7 +13324,6 @@ run_analyze_log_v2() {
 # -*- coding: utf-8 -*-
 # analyze_log_v24.py
 # 版本: v24.0
-# 变更说明详见同目录 CHANGELOG.html
 
 import re
 import sys
@@ -13628,7 +13629,6 @@ const list=document.createElement('ul');list.className='deadlock-lock-events';da
 function downloadPlainText(button,text){const originalText=button.textContent;const reset=()=>{button.disabled=false;button.textContent=originalText;button.classList.remove('copied');};try{button.disabled=true;button.textContent='生成中';const blob=new Blob([text],{type:'text/plain;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download=button.getAttribute('data-filename')||'download.txt';document.body.appendChild(anchor);anchor.click();anchor.remove();URL.revokeObjectURL(url);button.textContent='已下载';button.classList.add('copied');setTimeout(reset,1500);}catch(error){reset();alert('下载失败: '+error.message);}}
 function downloadGeneratedSql(button){try{downloadPlainText(button,buildGeneratedSql(generatedSqlParts(button)));}catch(error){alert('下载失败: '+error.message);}}
 function downloadGeneratedPrepared(button){try{const parts=generatedSqlParts(button);const text=buildGeneratedPrepared(parts,button.getAttribute('data-prepared-name')||'bind_sql');downloadPlainText(button,text);}catch(error){alert('下载失败: '+error.message);}}"""
-
 
 class _Base64StreamWriter:
     """gzip fileobj：按 3 字节边界增量 Base64，避免完整中间字节串。"""
@@ -17113,7 +17113,85 @@ def parse_datetime(date_str):
 
 
 
-# Argument parsing
+# 命令行参数：专用解析函数集中定义，且必须先于 parser.add_argument。
+def _parse_event_filter_arg(value):
+    """解析 --exclude / --include 的单个筛选参数，逗号分隔时返回多个条件。"""
+    if value is None:
+        raise argparse.ArgumentTypeError("过滤条件不能为空")
+    conditions = []
+    field = ''
+    for item in str(value).split(','):
+        s = item.strip()
+        if ':' in s:
+            field, _, val = s.partition(':')
+            field = field.strip().lower()
+            val = val.strip()
+        elif field:
+            val = s
+            if not val:
+                continue
+        else:
+            raise argparse.ArgumentTypeError(
+                f"无效的过滤条件 '{s}'，格式应为 db:xxx / user:xxx / sql_id:xxx / table:xxx")
+        field_alias = {
+            'db': 'db', 'database': 'db',
+            'user': 'user', 'username': 'user', 'u': 'user',
+            'sql_id': 'sql_id', 'sqlid': 'sql_id', 'unique_id': 'sql_id',
+            'uniqueid': 'sql_id', 'uid': 'sql_id',
+            'table': 'table', 'tab': 'table',
+        }
+        if field not in field_alias:
+            raise argparse.ArgumentTypeError(
+                f"无效的过滤字段 '{field}'，支持: db / user / sql_id / table")
+        if not val:
+            raise argparse.ArgumentTypeError(f"过滤条件 '{s}' 的值不能为空")
+        conditions.append((field_alias[field], val))
+    if not conditions:
+        raise argparse.ArgumentTypeError("过滤条件不能为空")
+    return conditions[0] if len(conditions) == 1 else conditions
+
+
+def _parse_detail_arg(value):
+    """解析 --detail 参数值。
+
+    合法取值:
+        top       -> ('top', 20)      # 默认 Top20
+        top:N     -> ('top', N)       # 自定义 Top N
+        all       -> ('all', None)    # 所有慢 SQL
+
+    Returns:
+        tuple: (mode, topn)
+    """
+    if value is None:
+        return ('top', 20)  # nargs='?' 时 const 兜底, 正常不会走到
+    v = str(value).strip().lower()
+    if v == 'top':
+        return ('top', 20)
+    if v == 'all':
+        return ('all', None)
+    if v.startswith('top:'):
+        n_str = v[4:].strip()
+        try:
+            n = int(n_str)
+            if n <= 0:
+                raise ValueError
+            return ('top', n)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"--detail top:N 中 N 必须为正整数, 收到: '{n_str}'")
+    raise argparse.ArgumentTypeError(
+        f"无效的 --detail 取值 '{value}', 支持: top / top:N / all")
+
+
+def _parse_jobs(value):
+    if value.lower() == 'auto':
+        return 'auto'
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('并行度必须是正整数或 auto')
+
+
 parser = argparse.ArgumentParser(
     description='Vastbase/PostgreSQL 日志分析工具 - 分析日志并生成HTML格式的报告',
     formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -17196,38 +17274,6 @@ parser.add_argument('-o', '--output', type=str, default=None,
                          "2) 带文件名(如 /tmp/xxx.html 或 ./xxx)：使用该文件名，无 .html 后缀自动补；"
                          "3) 文件名以 .gz 结尾：直接输出 gzip 压缩包(html.gz)。")
 parser.add_argument('--debug', action='store_true', help="启用调试输出")
-def _parse_detail_arg(value):
-    """解析 --detail 参数值。
-
-    合法取值:
-        top       -> ('top', 20)      # 默认 Top20
-        top:N     -> ('top', N)       # 自定义 Top N
-        all       -> ('all', None)    # 所有慢 SQL
-
-    Returns:
-        tuple: (mode, topn)
-    """
-    if value is None:
-        return ('top', 20)  # nargs='?' 时 const 兜底, 正常不会走到
-    v = str(value).strip().lower()
-    if v == 'top':
-        return ('top', 20)
-    if v == 'all':
-        return ('all', None)
-    if v.startswith('top:'):
-        n_str = v[4:].strip()
-        try:
-            n = int(n_str)
-            if n <= 0:
-                raise ValueError
-            return ('top', n)
-        except ValueError:
-            raise argparse.ArgumentTypeError(
-                f"--detail top:N 中 N 必须为正整数, 收到: '{n_str}'")
-    raise argparse.ArgumentTypeError(
-        f"无效的 --detail 取值 '{value}', 支持: top / top:N / all")
-
-
 parser.add_argument('--detail', type=_parse_detail_arg, nargs='?', const=('top', 20), default=None,
                     metavar='top[:N]|all',
                     help="查询慢SQL的等待事件信息: top(默认按总耗时全局Top20), top:N(自定义全局TopN), all(查询所有慢SQL)。不指定则不查询")
@@ -17237,43 +17283,75 @@ parser.add_argument('--format', type=str, default='html', choices=['html', 'gz']
                     help="输出文件格式: html(默认, 仅保留纯 HTML 文件, 不压缩), gz(gzip 压缩后仅保留 .gz 压缩包)。"
                          "等价方式: -o 文件名以 .gz 结尾时也会触发压缩")
 
+parser.add_argument('--exclude', type=_parse_event_filter_arg, nargs='+', action='append',
+                    default=None, metavar='db:xxx|user:xxx|sql_id:xxx|table:xxx',
+                    help="排除事件: 按 数据库/用户/SQL unique_id/表对象 过滤, 支持逗号、空格分隔或重复参数。 "
+                         "table:t 匹配任意 schema, table:s.t 指定 schema。例: --exclude db:midb,testdb table:orders,sales.customers")
+parser.add_argument('--include', type=_parse_event_filter_arg, nargs='+', action='append',
+                    default=None, metavar='db:xxx|user:xxx|sql_id:xxx|table:xxx',
+                    help="仅包含事件: 命中任一条件即保留, exclude 优先; 配置 table 时仅保留有 SQL 文本的事件。 "
+                         "支持逗号、空格分隔或重复参数。例: --include db:midb table:orders,sales.customers")
+parser.add_argument('-j', '--jobs', type=_parse_jobs, default=1, metavar='N|auto',
+                    help='并行解析 worker 数; 默认 1(不使用并行); auto 自动设为 CPU 核数的一半(向上取整, 至少1), 显式 N 直接指定并行度')
+parser.add_argument('--sqlhc-workers', type=int, default=None, metavar='N',
+                    help='SQLHC/等待事件查询的独立并发数, 默认沿用 -j, 范围 [1, 8]; 不会提高日志解析并发')
+parser.add_argument('--aggregate-workers', type=int, default=None, metavar='N',
+                    help='流式缓存局部聚合并发数, 默认沿用 -j, 范围 [1, 8]')
+parser.add_argument('--worker-tasks', type=int, default=None, metavar='N',
+                    help='每个解析 worker 最多复用 N 个任务后回收; 默认不回收, 低内存长任务可设为 1')
+parser.add_argument('--progress-interval', type=float, default=0.5, metavar='SEC',
+                    help='进度与内存采样最小间隔秒数, 默认 0.5; 0 表示每次状态变化均输出')
+parser.add_argument('--no-db-probe', action='store_true',
+                    help='离线模式: 不执行日志前缀、日志目录、数据库版本、TRUNCATE 对象校验或 SQLHC 的数据库查询; 未给 -f 时仅尝试 PGDATA 默认目录')
+parser.add_argument('--no-special-events', action='store_true',
+                    help='可选减容: 不生成特殊事件分钟图表数据; 错误明细和计数仍保留')
+parser.add_argument('--sqlhc-download', choices=('gzip', 'plain'), default='gzip',
+                    help='SQLHC 下载格式: gzip 保持原 .txt.gz(默认), plain 改为直接下载 .txt')
+parser.add_argument('--payload-decode', choices=('eager', 'lazy'), default='eager',
+                    help='详情载荷解码时机: eager 首屏同步解码(默认), lazy 进入/操作详情栏目时再解码')
+parser.add_argument('--payload-decompress', choices=('pako', 'native'), default='pako',
+                    help='详情载荷解压器: pako(默认), native 使用浏览器 DecompressionStream 且不可用时回退 pako；native 需配合 --payload-decode lazy')
+parser.add_argument('--detail-dom', choices=('full', 'paged'), default='full',
+                    help='详情 DOM: full 预建全部隐藏行(默认), paged 首屏只建前 10 行并按需追加')
+parser.add_argument('--no-static-minify', action='store_true',
+                    help='保留内嵌静态 CSS 原始注释和空白；默认安全压缩 CSS，JS 使用定稿后离线语法压缩结果')
+parser.add_argument('--tempdir', type=str, default=None,
+                    help='临时文件目录, 默认 /tmp. fast 不使用; 默认模式的子目录: <tempdir>/analyze_log/<params_fp>/')
+parser.add_argument('--keep-temp', action='store_true',
+                    help='默认模式正常结束后保留临时文件和解析缓存供下次热命中; fast 不创建临时文件. 异常终止时保留已有缓存')
+parser.add_argument('--max-merge-mb', type=int, default=500,
+                    help='流式聚合阶段 PSS 峰值告警阈值(MB), 默认 500. PSS 不可用时回退 RSS; 超过时告警但不中止')
+parser.add_argument('--fast', choices=('full', 'random'), nargs='?', const='random', default=None,
+                    help='快速内存模式: 不带选项时默认 random; full 全量解析; random 每文件随机抽取日志块窗口. 均使用多进程解析和内存归并, 不创建缓存/临时文件')
+parser.add_argument('--sample-windows', type=int, default=1, metavar='N',
+                    help='--fast random 每文件随机采样的窗口数, 默认 1; 块策略每窗口最多 128 个日志块')
+parser.add_argument('--random-sampling', choices=('block', 'byte'), default='block',
+                    help='random 抽样策略: block 为原日志块等权窗口(默认), byte 为普通日志字节位置加权的 256KB 窗口')
 
-def _parse_event_filter_arg(value):
-    """解析 --exclude / --include 的单个筛选参数，逗号分隔时返回多个条件。"""
-    if value is None:
-        raise argparse.ArgumentTypeError("过滤条件不能为空")
-    conditions = []
-    field = ''
-    for item in str(value).split(','):
-        s = item.strip()
-        if ':' in s:
-            field, _, val = s.partition(':')
-            field = field.strip().lower()
-            val = val.strip()
-        elif field:
-            val = s
-            if not val:
-                continue
-        else:
-            raise argparse.ArgumentTypeError(
-                f"无效的过滤条件 '{s}'，格式应为 db:xxx / user:xxx / sql_id:xxx / table:xxx")
-        field_alias = {
-            'db': 'db', 'database': 'db',
-            'user': 'user', 'username': 'user', 'u': 'user',
-            'sql_id': 'sql_id', 'sqlid': 'sql_id', 'unique_id': 'sql_id',
-            'uniqueid': 'sql_id', 'uid': 'sql_id',
-            'table': 'table', 'tab': 'table',
-        }
-        if field not in field_alias:
-            raise argparse.ArgumentTypeError(
-                f"无效的过滤字段 '{field}'，支持: db / user / sql_id / table")
-        if not val:
-            raise argparse.ArgumentTypeError(f"过滤条件 '{s}' 的值不能为空")
-        conditions.append((field_alias[field], val))
-    if not conditions:
-        raise argparse.ArgumentTypeError("过滤条件不能为空")
-    return conditions[0] if len(conditions) == 1 else conditions
-
+args = parser.parse_args()
+if args.jobs == 'auto':
+    args.jobs = max(1, ((os.cpu_count() or 1) + 1) // 2)
+else:
+    args.jobs = max(1, args.jobs)
+# 单文件默认值保留为 None，仅在该分支按分片数选择并行度。
+args.sqlhc_workers = args.jobs if args.sqlhc_workers is None else max(1, min(8, args.sqlhc_workers))
+args.aggregate_workers = args.jobs if args.aggregate_workers is None else max(1, min(8, args.aggregate_workers))
+if args.worker_tasks is not None and args.worker_tasks < 1:
+    parser.error('--worker-tasks 必须是正整数')
+if args.progress_interval < 0:
+    parser.error('--progress-interval 不能为负数')
+if args.payload_decompress == 'native' and args.payload_decode != 'lazy':
+    parser.error('--payload-decompress native 需要配合 --payload-decode lazy')
+_MAX_TASKS_PER_CHILD = args.worker_tasks
+if args.sample_windows < 1:
+    parser.error('--sample-windows 必须是正整数')
+if args.sample_windows != 1 and args.fast != 'random':
+    parser.error('--sample-windows 仅适用于 --fast random')
+if args.random_sampling != 'block' and args.fast != 'random':
+    parser.error('--random-sampling 仅适用于 --fast random')
+if args.fast:
+    print('快速内存模式: %s%s；不创建分析缓存或临时文件' % (
+        args.fast, '，每文件 %d 个随机窗口' % args.sample_windows if args.fast == 'random' else ''))
 
 def _normalize_event_filter(items):
     """归一化为 {'db': set(), 'user': set(), 'sql_id': set(), 'table': set()}。
@@ -17352,73 +17430,6 @@ def _event_passes_filter(database, user, unique_id, include, exclude, sql_text=N
     return True
 
 
-parser.add_argument('--exclude', type=_parse_event_filter_arg, nargs='+', action='append',
-                    default=None, metavar='db:xxx|user:xxx|sql_id:xxx|table:xxx',
-                    help="排除事件: 按 数据库/用户/SQL unique_id/表对象 过滤, 支持逗号、空格分隔或重复参数。 "
-                         "table:t 匹配任意 schema, table:s.t 指定 schema。例: --exclude db:midb,testdb table:orders,sales.customers")
-parser.add_argument('--include', type=_parse_event_filter_arg, nargs='+', action='append',
-                    default=None, metavar='db:xxx|user:xxx|sql_id:xxx|table:xxx',
-                    help="仅包含事件: 命中任一条件即保留, exclude 优先; 配置 table 时仅保留有 SQL 文本的事件。 "
-                         "支持逗号、空格分隔或重复参数。例: --include db:midb table:orders,sales.customers")
-parser.add_argument('-j', '--jobs', type=int, default=None, metavar='N',
-                    help='并行解析 worker 数; 默认自动(CPU 50%,向上取整且至少4), 显式 N 直接指定并行度, 不按分片数缩减')
-parser.add_argument('--sqlhc-workers', type=int, default=None, metavar='N',
-                    help='SQLHC/等待事件查询的独立并发数, 默认沿用 -j, 范围 [1, 8]; 不会提高日志解析并发')
-parser.add_argument('--aggregate-workers', type=int, default=None, metavar='N',
-                    help='流式缓存局部聚合并发数, 默认沿用 -j, 范围 [1, 8]')
-parser.add_argument('--worker-tasks', type=int, default=None, metavar='N',
-                    help='每个解析 worker 最多复用 N 个任务后回收; 默认不回收, 低内存长任务可设为 1')
-parser.add_argument('--progress-interval', type=float, default=0.5, metavar='SEC',
-                    help='进度与内存采样最小间隔秒数, 默认 0.5; 0 表示每次状态变化均输出')
-parser.add_argument('--no-db-probe', action='store_true',
-                    help='离线模式: 不执行日志前缀、日志目录、数据库版本、TRUNCATE 对象校验或 SQLHC 的数据库查询; 未给 -f 时仅尝试 PGDATA 默认目录')
-parser.add_argument('--no-special-events', action='store_true',
-                    help='可选减容: 不生成特殊事件分钟图表数据; 错误明细和计数仍保留')
-parser.add_argument('--sqlhc-download', choices=('gzip', 'plain'), default='gzip',
-                    help='SQLHC 下载格式: gzip 保持原 .txt.gz(默认), plain 改为直接下载 .txt')
-parser.add_argument('--payload-decode', choices=('eager', 'lazy'), default='eager',
-                    help='详情载荷解码时机: eager 首屏同步解码(默认), lazy 进入/操作详情栏目时再解码')
-parser.add_argument('--payload-decompress', choices=('pako', 'native'), default='pako',
-                    help='详情载荷解压器: pako(默认), native 使用浏览器 DecompressionStream 且不可用时回退 pako；native 需配合 --payload-decode lazy')
-parser.add_argument('--detail-dom', choices=('full', 'paged'), default='full',
-                    help='详情 DOM: full 预建全部隐藏行(默认), paged 首屏只建前 10 行并按需追加')
-parser.add_argument('--no-static-minify', action='store_true',
-                    help='保留内嵌静态 CSS 原始注释和空白；默认安全压缩 CSS，JS 使用定稿后离线语法压缩结果')
-parser.add_argument('--tempdir', type=str, default=None,
-                    help='临时文件目录, 默认 /tmp. fast 不使用; 默认模式的子目录: <tempdir>/analyze_log/<params_fp>/')
-parser.add_argument('--keep-temp', action='store_true',
-                    help='默认模式正常结束后保留临时文件和解析缓存供下次热命中; fast 不创建临时文件. 异常终止时保留已有缓存')
-parser.add_argument('--max-merge-mb', type=int, default=500,
-                    help='流式聚合阶段 PSS 峰值告警阈值(MB), 默认 500. PSS 不可用时回退 RSS; 超过时告警但不中止')
-parser.add_argument('--fast', choices=('full', 'random'), nargs='?', const='random', default=None,
-                    help='快速内存模式: 不带选项时默认 random; full 全量解析; random 每文件随机抽取日志块窗口. 均使用多进程解析和内存归并, 不创建缓存/临时文件')
-parser.add_argument('--sample-windows', type=int, default=1, metavar='N',
-                    help='--fast random 每文件随机采样的窗口数, 默认 1; 块策略每窗口最多 128 个日志块')
-parser.add_argument('--random-sampling', choices=('block', 'byte'), default='block',
-                    help='random 抽样策略: block 为原日志块等权窗口(默认), byte 为普通日志字节位置加权的 256KB 窗口')
-
-args = parser.parse_args()
-args.jobs = (max(1, args.jobs) if args.jobs is not None else
-             max(4, ((os.cpu_count() or 1) + 1) // 2))
-# 单文件默认值保留为 None，仅在该分支按分片数选择并行度。
-args.sqlhc_workers = args.jobs if args.sqlhc_workers is None else max(1, min(8, args.sqlhc_workers))
-args.aggregate_workers = args.jobs if args.aggregate_workers is None else max(1, min(8, args.aggregate_workers))
-if args.worker_tasks is not None and args.worker_tasks < 1:
-    parser.error('--worker-tasks 必须是正整数')
-if args.progress_interval < 0:
-    parser.error('--progress-interval 不能为负数')
-if args.payload_decompress == 'native' and args.payload_decode != 'lazy':
-    parser.error('--payload-decompress native 需要配合 --payload-decode lazy')
-_MAX_TASKS_PER_CHILD = args.worker_tasks
-if args.sample_windows < 1:
-    parser.error('--sample-windows 必须是正整数')
-if args.sample_windows != 1 and args.fast != 'random':
-    parser.error('--sample-windows 仅适用于 --fast random')
-if args.random_sampling != 'block' and args.fast != 'random':
-    parser.error('--random-sampling 仅适用于 --fast random')
-if args.fast:
-    print('快速内存模式: %s%s；不创建分析缓存或临时文件' % (
-        args.fast, '，每文件 %d 个随机窗口' % args.sample_windows if args.fast == 'random' else ''))
 
 # 归一化 include/exclude 过滤条件，供 parse_all_events 使用
 _EVENT_INCLUDE = _normalize_event_filter(args.include)
@@ -17510,7 +17521,6 @@ print(f"过滤模式: {' + '.join(_mode_descriptions[mode] for mode in ('query',
 
 if args.version:
     print(f"The version is {__version__}")
-    print("详细变更历史请参考 CHANGELOG.html ")
     sys.exit(0)
 
 # 获取日志行前缀格式
@@ -18822,6 +18832,116 @@ def parse_diff_interval(diff_str):
         print(f"错误: 无效的对比间隔单位 '{unit}'，应为 m/h/d")
         sys.exit(1)
 diff_interval = parse_diff_interval(args.diff)
+
+
+def _iter_standard_log_lines(file_name):
+    """逐行产出普通日志/gzip；不把整份日志读入内存。"""
+    opener = gzip.open if file_name.lower().endswith('.gz') else open
+    with opener(file_name, 'rt', encoding='utf-8', errors='ignore') as stream:
+        for line in stream:
+            yield line
+
+
+def _iter_csv_log_lines(file_name):
+    """逐行转换 CSV 日志；保持现有转换器的字段和消息语义。"""
+    merged_lines = []
+    current_line = None
+    for line in _iter_standard_log_lines(file_name):
+        line = line.rstrip('\r\n')
+        match = re.match(
+            r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+\d{2}:\d{2}\s+stdout\s+F\s+(.*)', line)
+        if match:
+            actual = match.group(1)
+            current_line = actual if current_line is None else current_line + '\n' + actual
+        else:
+            if current_line is not None:
+                merged_lines.append(current_line)
+            current_line = line
+        if len(merged_lines) >= 1000:
+            for converted in _convert_csv_lines(merged_lines):
+                yield converted
+            merged_lines.clear()
+    if current_line is not None:
+        merged_lines.append(current_line)
+    for converted in _convert_csv_lines(merged_lines):
+        yield converted
+
+
+def _convert_csv_lines(lines):
+    """按既有 CSV 转换器的分支转换一批逻辑行。"""
+    prefix_fields = []
+    csv_field_map = {
+        '%u': 'user', '%d': 'database', '%r': 'remote_host', '%p': 'thread_id',
+        '%S': 'session_id', '%c': 'session_id', '%x': 'transaction_id',
+        '%l': 'log_line_number', '%v': 'virtual_transaction_id',
+        '%q': 'backend_type', '%i': 'application_name',
+    }
+    index = 0
+    while index < len(log_prefix):
+        field = csv_field_map.get(log_prefix[index:index + 2])
+        if field and field not in prefix_fields:
+            prefix_fields.append(field)
+        index += 2 if log_prefix[index:index + 2] in csv_field_map or log_prefix[index:index + 2] in ('%m', '%t', '%s', '%n') else 1
+    if 'user' not in prefix_fields and 'database' not in prefix_fields:
+        prefix_fields = ['user', 'database', 'remote_host', 'thread_id', 'session_id']
+    # csv.reader 直接消费“去行尾的物理行列表”会丢失引号字段内部换行；
+    # 在有界批次内重建换行，保证多行 SQL 与整文件转换入口一致。
+    for row in csv.reader(io.StringIO('\n'.join(lines))):
+        if not row or (len(row) == 2 and row[0].strip() == '采集时间'):
+            continue
+        parsed = parse_csv_log_line(row)
+        if not parsed:
+            continue
+        timestamp = row[0].strip() if len(row) == 2 else parsed['timestamp']
+        if timestamp and '.' not in timestamp:
+            timestamp += '.000'
+        values = {field: parsed.get(field, '') or '' for field in
+                  ('user', 'database', 'thread_id', 'session_id', 'transaction_id')}
+        values['remote_host'] = parsed['ip'] or ''
+        values.update({'log_line_number': '', 'virtual_transaction_id': '',
+                       'backend_type': '', 'application_name': ''})
+        prefix = ' '.join(values.get(field, '') or '-' for field in prefix_fields)
+        message = parsed['message']
+        severity = parsed.get('severity', '') or ''
+        if severity in ('ERROR', 'WARNING', 'FATAL', 'PANIC') and not re.match(
+                r'^\s*(?:ERROR|WARNING|FATAL|PANIC)\s*:', message, re.IGNORECASE):
+            message = severity + ':  ' + message
+        duration = re.match(r'duration:\s*([\d.]+)\s*ms\s+(.*)', message, re.IGNORECASE | re.DOTALL)
+        if duration and ('execute' in message.lower() or 'bind' in message.lower()):
+            uid = re.search(r'unique\s+id\s+(\S+)\s+(?:execute|bind)\s+(<[^>]*>|\S+):\s*(.*)',
+                            duration.group(2), re.IGNORECASE | re.DOTALL)
+            if uid:
+                yield '%s %s LOG: 00000: duration: %s ms unique id %s execute %s: %s' % (
+                    timestamp, prefix, duration.group(1), uid.group(1), uid.group(2), uid.group(3))
+                continue
+        if parsed['query']:
+            query_lines = parsed['query'].split('\n')
+            message += '\nQuery Text: ' + query_lines[0]
+            for query_line in query_lines[1:]:
+                message += '\n\t' + query_line
+        for field, marker in (('detail', 'DETAIL'), ('hint', 'HINT'), ('context', 'CONTEXT')):
+            if parsed[field]:
+                message += '\n%s: %s' % (marker, parsed[field])
+        yield '%s %s %s' % (timestamp, prefix, message)
+
+
+def _iter_log_block_pairs(file_name):
+    """按 TIMESTAMP_PATTERN 增量构块，返回 (timestamp, body)。"""
+    lines = (_iter_csv_log_lines(file_name) if is_csv_file(file_name)
+             else _iter_standard_log_lines(file_name))
+    current = None
+    for line in lines:
+        match = TIMESTAMP_PATTERN.search(line)
+        if match:
+            if current is not None:
+                yield current[0], ''.join(current[1])
+            current = [match.group(1), [line[match.end():]]]
+        elif current is not None:
+            current[1].append(line)
+    if current is not None:
+        yield current[0], ''.join(current[1])
+
+
 # 如果没有指定-f参数，则自动获取数据库日志目录并分析最近2天的日志文件
 if not args.file:
     print("未指定日志文件，尝试自动获取数据库日志目录...")
@@ -20033,114 +20153,6 @@ def process_single_file(file_name, args, total_elapsed_time=0, quiet=False):
     gc.collect()
 
     return total_list, deadlock_list, file_size_mb, lock_event_list, lock_chain_list, error_list, connection_stats
-
-def _iter_standard_log_lines(file_name):
-    """逐行产出普通日志/gzip；不把整份日志读入内存。"""
-    opener = gzip.open if file_name.lower().endswith('.gz') else open
-    with opener(file_name, 'rt', encoding='utf-8', errors='ignore') as stream:
-        for line in stream:
-            yield line
-
-
-def _iter_csv_log_lines(file_name):
-    """逐行转换 CSV 日志；保持现有转换器的字段和消息语义。"""
-    merged_lines = []
-    current_line = None
-    for line in _iter_standard_log_lines(file_name):
-        line = line.rstrip('\r\n')
-        match = re.match(
-            r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+\d{2}:\d{2}\s+stdout\s+F\s+(.*)', line)
-        if match:
-            actual = match.group(1)
-            current_line = actual if current_line is None else current_line + '\n' + actual
-        else:
-            if current_line is not None:
-                merged_lines.append(current_line)
-            current_line = line
-        if len(merged_lines) >= 1000:
-            for converted in _convert_csv_lines(merged_lines):
-                yield converted
-            merged_lines.clear()
-    if current_line is not None:
-        merged_lines.append(current_line)
-    for converted in _convert_csv_lines(merged_lines):
-        yield converted
-
-
-def _convert_csv_lines(lines):
-    """按既有 CSV 转换器的分支转换一批逻辑行。"""
-    prefix_fields = []
-    csv_field_map = {
-        '%u': 'user', '%d': 'database', '%r': 'remote_host', '%p': 'thread_id',
-        '%S': 'session_id', '%c': 'session_id', '%x': 'transaction_id',
-        '%l': 'log_line_number', '%v': 'virtual_transaction_id',
-        '%q': 'backend_type', '%i': 'application_name',
-    }
-    index = 0
-    while index < len(log_prefix):
-        field = csv_field_map.get(log_prefix[index:index + 2])
-        if field and field not in prefix_fields:
-            prefix_fields.append(field)
-        index += 2 if log_prefix[index:index + 2] in csv_field_map or log_prefix[index:index + 2] in ('%m', '%t', '%s', '%n') else 1
-    if 'user' not in prefix_fields and 'database' not in prefix_fields:
-        prefix_fields = ['user', 'database', 'remote_host', 'thread_id', 'session_id']
-    # csv.reader 直接消费“去行尾的物理行列表”会丢失引号字段内部换行；
-    # 在有界批次内重建换行，保证多行 SQL 与整文件转换入口一致。
-    for row in csv.reader(io.StringIO('\n'.join(lines))):
-        if not row or (len(row) == 2 and row[0].strip() == '采集时间'):
-            continue
-        parsed = parse_csv_log_line(row)
-        if not parsed:
-            continue
-        timestamp = row[0].strip() if len(row) == 2 else parsed['timestamp']
-        if timestamp and '.' not in timestamp:
-            timestamp += '.000'
-        values = {field: parsed.get(field, '') or '' for field in
-                  ('user', 'database', 'thread_id', 'session_id', 'transaction_id')}
-        values['remote_host'] = parsed['ip'] or ''
-        values.update({'log_line_number': '', 'virtual_transaction_id': '',
-                       'backend_type': '', 'application_name': ''})
-        prefix = ' '.join(values.get(field, '') or '-' for field in prefix_fields)
-        message = parsed['message']
-        severity = parsed.get('severity', '') or ''
-        if severity in ('ERROR', 'WARNING', 'FATAL', 'PANIC') and not re.match(
-                r'^\s*(?:ERROR|WARNING|FATAL|PANIC)\s*:', message, re.IGNORECASE):
-            message = severity + ':  ' + message
-        duration = re.match(r'duration:\s*([\d.]+)\s*ms\s+(.*)', message, re.IGNORECASE | re.DOTALL)
-        if duration and ('execute' in message.lower() or 'bind' in message.lower()):
-            uid = re.search(r'unique\s+id\s+(\S+)\s+(?:execute|bind)\s+(<[^>]*>|\S+):\s*(.*)',
-                            duration.group(2), re.IGNORECASE | re.DOTALL)
-            if uid:
-                yield '%s %s LOG: 00000: duration: %s ms unique id %s execute %s: %s' % (
-                    timestamp, prefix, duration.group(1), uid.group(1), uid.group(2), uid.group(3))
-                continue
-        if parsed['query']:
-            query_lines = parsed['query'].split('\n')
-            message += '\nQuery Text: ' + query_lines[0]
-            for query_line in query_lines[1:]:
-                message += '\n\t' + query_line
-        for field, marker in (('detail', 'DETAIL'), ('hint', 'HINT'), ('context', 'CONTEXT')):
-            if parsed[field]:
-                message += '\n%s: %s' % (marker, parsed[field])
-        yield '%s %s %s' % (timestamp, prefix, message)
-
-
-def _iter_log_block_pairs(file_name):
-    """按 TIMESTAMP_PATTERN 增量构块，返回 (timestamp, body)。"""
-    lines = (_iter_csv_log_lines(file_name) if is_csv_file(file_name)
-             else _iter_standard_log_lines(file_name))
-    current = None
-    for line in lines:
-        match = TIMESTAMP_PATTERN.search(line)
-        if match:
-            if current is not None:
-                yield current[0], ''.join(current[1])
-            current = [match.group(1), [line[match.end():]]]
-        elif current is not None:
-            current[1].append(line)
-    if current is not None:
-        yield current[0], ''.join(current[1])
-
 
 class LogShardReader:
     """只保存块定位信息；普通文件按偏移读取，压缩/CSV 使用临时块仓。"""
