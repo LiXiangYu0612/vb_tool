@@ -110,6 +110,7 @@ vb_tool list
 
 | 版本 | 日期 | 要点 |
 |------|------|------|
+| v2.6.24 | 2026-12-28 | `sqlstat` / `slow` / `sqlhc` 所有计算 `plan_hash_value` 的地方（10 处表达式、4 条 SQL）在原有 3 层归一化之外新增两条分区算子模糊规则：`Iterations:` 行数字→`N`、`Selected Partitions:` 行内容→`N`（`gm` 多行）；同一语句因日期常量不同而裁剪到不同分区时不再被算成多个计划。 |
 | v2.6.23 | 2026-12-28 | tidwatch 标明线程/进程口径：输出文件头写明观测对象是进程主线程还是某个工作线程（`# target: thread <TID> of process <TGID> (...)`）；每行 I/O 列改名 `thread-io r=… w=…`，summary 的 `IO:` 改为 `thread IO (/proc/<tgid>/task/<tid>/io, this thread only)`，与 v2.6.21 之前的进程级汇总日志可区分；帮助按当前实际输出重写。 |
 | v2.6.22 | 2026-12-28 | analyze_log_v2 内嵌脚本更新（v24.1 修订）：`-j/--jobs` 默认值由“自动（CPU 一半、至少 4）”改为 **默认 1 不并行**，并支持 `-j auto`（CPU 核数一半，向上取整至少 1）；`--sqlhc-workers`/`--aggregate-workers` 未指定时沿用 `-j`；参数解析函数集中前置；帮助同步更新。 |
 | v2.6.21 | 2026-12-28 | tidwatch 修复线程级 I/O 口径：`/proc/<tid>/io` 是线程组共享的进程级汇总（同进程所有线程读数相同），改读 `/proc/<tgid>/task/<tid>/io`，`r=`/`w=`/`rd/s` 与 summary 的 IO 现在是该线程自己的数据；status/wchan/stack/comm/delay 同步走 task 路径。 |
