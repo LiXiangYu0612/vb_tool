@@ -634,6 +634,9 @@ sp_help() {
     echo "  Usage: vb_tool sp <guc>"
     echo "  Description: display guc parameter"
     echo "  -P <port>: database port (default: current \$PGPORT)"
+    echo "  <guc> is a substring match on the parameter name (sp wal lists every"
+    echo "  parameter whose name contains wal). A name that matches nothing"
+    echo "  prints a notice and exits 1."
     echo ""
 }
 
@@ -655,9 +658,13 @@ sqltext_help() {
 
 st_help() {
     echo "Options for st:"
-    echo "  Usage: vb_tool st <relname>"
+    echo "  Usage: vb_tool st <relname> | <schema.relname>"
     echo "  Description: display dict table or view"
     echo "  -P <port>: database port (default: current \$PGPORT)"
+    echo "  Forms:"
+    echo "    <relname>         substring match on the table/view name (any schema)"
+    echo "    <schema.relname>  exact match on schema and name"
+    echo "  A name that matches nothing prints a notice and exits 1."
     echo ""
 }
 
@@ -1329,14 +1336,14 @@ run_flamegraph() {
             S) STRICT=1 ;;
             *)
                 echo "Error: unknown option -$OPTARG" >&2
-                return 1
+                return 2
                 ;;
         esac
     done
 
     if ! [[ "$SLEEP" =~ ^[0-9]+$ ]] || [ "$SLEEP" -lt 1 ]; then
         echo "Error: -s must be a positive integer" >&2
-        return 1
+        return 2
     fi
 
     if [ -n "$PID" ] && ! [[ "$PID" =~ ^[0-9]+$ ]]; then
@@ -1345,11 +1352,11 @@ run_flamegraph() {
     fi
     if [ -n "$TID" ] && ! [[ "$TID" =~ ^[0-9]+$ ]]; then
         echo "Error: -t must be a numeric TID" >&2
-        return 1
+        return 2   # usage error
     fi
     if [ -n "$TID" ] && [ -n "$PID" ]; then
         echo "Error: -p and -t are mutually exclusive" >&2
-        return 1
+        return 2   # usage error
     fi
     if [ -n "$TID" ] && [ ! -d "/proc/$TID/task/$TID" ]; then
         echo "Error: /proc/$TID/task/$TID not found (TID must be a thread id, not the process pid)" >&2
@@ -3544,7 +3551,7 @@ _osw_netstat_one() {
 run_osw_netstat() {
     if [[ $# -ne 2 ]]; then
         echo "Error: osw_netstat requires <interface> and <file|dir>" >&2
-        return 1
+        return 2   # usage error
     fi
     local INTERFACE="$1" TARGET="$2"
     local rc=0 f
@@ -4309,12 +4316,12 @@ run_osw() {
     # Validate parameters
     if ! [[ "$interval" =~ ^[0-9]+$ ]] || [ "$interval" -lt 1 ]; then
         echo "Error: interval must be a positive integer" >&2
-        return 1
+        return 2
     fi
     
     if ! [[ "$duration" =~ ^[0-9]+$ ]] || [ "$duration" -lt 1 ]; then
         echo "Error: duration must be a positive integer" >&2
-        return 1
+        return 2
     fi
     
     # Print start information
@@ -4649,15 +4656,15 @@ run_recover_table() {
         s) schema_name="$OPTARG" ;;
         t) table_name="$OPTARG" ;;
         n) rows_per_page="$OPTARG" ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
 
     if [ -z "$db_name" ] || [ -z "$schema_name" ] || [ -z "$table_name" ]; then
         echo "Error: -d (database), -s (schema), and -t (table) parameters are required" >&2
         recover_table_help
-        exit 1
+        return 2   # usage error
     fi
     
     # -n must be >= 1: 0 passed the "is it an integer" test and then ran the
@@ -4666,14 +4673,14 @@ run_recover_table() {
     # can hold is bounded by the smallest tuple size, so cap at a generous value.
     case "${rows_per_page:-}" in ''|*[!0-9]*)
         echo "Error: -n expects a positive integer, got '${rows_per_page:-}'" >&2
-        exit 1;;
+        return 2;;
         0)
         echo "Error: -n expects a positive integer (>= 1), got '0' -- 0 would copy only one tuple per page" >&2
-        exit 1;;
+        return 2;;
         *)
         if [ "$rows_per_page" -gt 20000 ]; then
             echo "Error: -n expects 1..20000, got '$rows_per_page'" >&2
-            exit 1
+            return 2
         fi ;;
     esac
     # ---- guards (2026-12-29 audit). recover_table WRITES into the target
@@ -4696,19 +4703,19 @@ run_recover_table() {
             if [ "${VB_RECOVER_FORCE:-0}" != "1" ]; then
                 echo "Error: refusing to recover from system schema '$schema_name' (catalog rows are not user data)." >&2
                 echo "       If this is really intended, set VB_RECOVER_FORCE=1." >&2
-                exit 2
+                return 2
             fi ;;
     esac
     _rt_kind=$(PGCONNECT_TIMEOUT=10 psql -d "$db_name" -tAq -c "select coalesce((select c.relkind from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='$_rt_schema_esc' and c.relname='$_rt_table_esc' limit 1),'')" 2>&1) \
-        || { echo "Error: cannot reach database '$db_name': $_rt_kind" >&2; exit 1; }
+        || { echo "Error: cannot reach database '$db_name': $_rt_kind" >&2; return 1; }
     case "$_rt_kind" in
-        '') echo "Error: table '${schema_name}.${table_name}' does not exist in database '$db_name'" >&2; exit 1 ;;
+        '') echo "Error: table '${schema_name}.${table_name}' does not exist in database '$db_name'" >&2; return 1 ;;
         r) ;;
-        *)  echo "Error: '${schema_name}.${table_name}' is not an ordinary table (relkind='$_rt_kind'); only ordinary tables can be recovered this way" >&2; exit 2 ;;
+        *)  echo "Error: '${schema_name}.${table_name}' is not an ordinary table (relkind='$_rt_kind'); only ordinary tables can be recovered this way" >&2; return 2 ;;
     esac
     if [ "$(PGCONNECT_TIMEOUT=10 psql -d "$db_name" -tAq -c 'select pg_is_in_recovery()' 2>/dev/null)" = "t" ]; then
         echo "Error: database '$db_name' is in recovery (standby): the recovery table cannot be created there. Run against the primary." >&2
-        exit 1
+        return 1
     fi
     echo "Starting table recovery: database=$db_name, schema=$schema_name, table=$table_name, rows_per_page=$rows_per_page"
     # the DO block below embeds the two names as single-quoted literals: a quote in the
@@ -4778,28 +4785,28 @@ run_redo() {
         s) standby_log="$OPTARG" ;;
         \?) 
             echo "Invalid option: -$OPTARG" >&2
-            exit 1
+            return 2
             ;;
         :)
             echo "Option -$OPTARG requires argument" >&2
-            exit 1
+            return 2
             ;;
       esac
     done
 
     if [ -z "$log_file" ]; then
         echo "Error: -f (log file) parameter is required" >&2
-        exit 1
+        return 2
     fi
     
     if [ ! -f "$log_file" ]; then
         echo "Error: Log file '$log_file' does not exist" >&2
-        exit 1
+        return 1
     fi
 
     if [ "$mode" = "primary" ] && [ ! -z "$standby_log" ] && [ ! -f "$standby_log" ]; then
         echo "Error: Standby log file '$standby_log' does not exist" >&2
-        exit 1
+        return 1
     fi
     
     if [ "$mode" = "primary" ]; then
@@ -5163,7 +5170,7 @@ run_redo() {
         # ★未知模式显式报错 (2026-11-26 复核): 原来无 else, -m Standby/-m stndby
         #   之类拼写错两个分支都不进, 空输出 rc=0, 用户误以为日志里没有数据
         echo "Error: unknown -m mode '$mode' (expected: primary or standby)" >&2
-        exit 1
+        return 2
     fi
 }
 
@@ -5480,7 +5487,7 @@ run_memhist() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -b requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -b: $1" >&2
@@ -5504,7 +5511,7 @@ run_memhist() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -e requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -e: $1" >&2
@@ -5526,7 +5533,7 @@ run_memhist() {
                 ;;
             -*)
                 echo "Error: Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 args+=("$1")
@@ -5537,12 +5544,12 @@ run_memhist() {
     
     if [ ${#args[@]} -gt 0 ]; then
         echo "Error: Unexpected arguments: ${args[*]}" >&2
-        return 1
+        return 2
     fi
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
-        return 1
+        return 2
     fi
     
     format_time() {
@@ -5671,15 +5678,15 @@ run_show_privilege() {
         d) db_param="$OPTARG" ;;
         s) schema_param="$OPTARG" ;;
         t) table_param="$OPTARG" ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
 
     if [ -z "$db_param" ]; then
         echo "Error: -d parameters required" >&2
         priv_help
-        exit 1
+        return 2   # usage error: -d required
     fi
 
     # ★\set 改命令行 -v (2026-11-27 复核): \set '$var' 行对含引号的值会先在
@@ -5863,21 +5870,21 @@ EOF
 run_redundant_index() {
     if [ $# -eq 0 ]; then
         index_check_help
-        return 1
+        return 2   # usage error
     fi
 	
     local db_name=""
     while getopts ":d:" opt; do
       case $opt in
         d) db_name="$OPTARG" ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
 
     if [ -z "$db_name" ] ; then
         echo "Error: -d (database) parameters are required" >&2
-        exit 1
+        return 2
     fi
     
 psql -d "$db_name" -P footer=off <<EOF
@@ -6061,14 +6068,14 @@ run_tabstat() {
         d) db_name="$OPTARG" ;;
         s) schema_name="$OPTARG" ;;
         t) table_name="$OPTARG" ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
 
     if [ -z "$db_name" ] || [ -z "$schema_name" ] || [ -z "$table_name" ]; then
         echo "Error: -d (database), -s (schema), and -t (table) parameters are required" >&2
-        exit 1
+        return 2
     fi
 
 # ★\set 改命令行 -v (2026-11-27 复核): \set '$var' 对含引号的值在元命令层碎掉;
@@ -6475,7 +6482,7 @@ run_wdr_tabstat() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -b requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -b: $1" >&2
@@ -6499,7 +6506,7 @@ run_wdr_tabstat() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -e requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -e: $1" >&2
@@ -6523,7 +6530,7 @@ run_wdr_tabstat() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -d requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 db_name="$1"
                 shift
@@ -6532,7 +6539,7 @@ run_wdr_tabstat() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -s requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 schema_name="$1"
                 shift
@@ -6541,14 +6548,14 @@ run_wdr_tabstat() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -t requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 table_name="$1"
                 shift
                 ;;
             -*)
                 echo "Error: Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 shift
@@ -6558,15 +6565,15 @@ run_wdr_tabstat() {
 
     if [ -z "$db_name" ]; then
         echo "Error: -d database_name is required" >&2
-        return 1
+        return 2
     fi
     if [ -z "$schema_name" ]; then
         echo "Error: -s schema_name is required" >&2
-        return 1
+        return 2
     fi
     if [ -z "$table_name" ]; then
         echo "Error: -t table_name is required" >&2
-        return 1
+        return 2
     fi
     # ★单引号转义 (2026-11-26 复核): 标识符可含引号, 未转义拼进 SQL 语法错误
     db_name=${db_name//\'/\'\'}
@@ -6575,7 +6582,7 @@ run_wdr_tabstat() {
 
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
-        return 1
+        return 2
     fi
 
     format_time() {
@@ -6719,7 +6726,7 @@ run_wdr_topsql() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -b requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -b: $1" >&2
@@ -6743,7 +6750,7 @@ run_wdr_topsql() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -e requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -e: $1" >&2
@@ -6767,11 +6774,11 @@ run_wdr_topsql() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -n requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]+$ ]]; then
                     echo "Error: -n must be a number: $1" >&2
-                    return 1
+                    return 2
                 fi
                 top_n="$1"
                 shift
@@ -6780,7 +6787,7 @@ run_wdr_topsql() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -t requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[1-3]$ ]]; then
                     echo "Error: -t must be 1 (time), 2 (cpu), or 3 (io): $1" >&2
@@ -6791,7 +6798,7 @@ run_wdr_topsql() {
                 ;;
             -*)
                 echo "Error: Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 shift
@@ -6801,7 +6808,7 @@ run_wdr_topsql() {
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
-        return 1
+        return 2
     fi
     
     format_time() {
@@ -6998,7 +7005,7 @@ run_wdr_summary() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -b requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -b: $1" >&2
@@ -7022,7 +7029,7 @@ run_wdr_summary() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -e requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -e: $1" >&2
@@ -7044,7 +7051,7 @@ run_wdr_summary() {
                 ;;
             -*)
                 echo "Error: Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 args+=("$1")
@@ -7055,12 +7062,12 @@ run_wdr_summary() {
     
     if [ ${#args[@]} -gt 0 ]; then
         echo "Error: Unexpected arguments: ${args[*]}" >&2
-        return 1
+        return 2
     fi
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
-        return 1
+        return 2
     fi
     
     format_time() {
@@ -7242,7 +7249,7 @@ run_wdr_event() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -b requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -b: $1" >&2
@@ -7284,7 +7291,7 @@ run_wdr_event() {
                 shift
                 if [[ $# -eq 0 || "$1" =~ ^- ]]; then
                     echo "Error: -e requires a value" >&2
-                    return 1
+                    return 2
                 fi
                 if [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
                     echo "Error: Invalid time format for -e: $1" >&2
@@ -7306,7 +7313,7 @@ run_wdr_event() {
                 ;;
             -*)
                 echo "Error: Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 shift
@@ -7316,7 +7323,7 @@ run_wdr_event() {
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
-        return 1
+        return 2
     fi
     
     format_time() {
@@ -7950,20 +7957,39 @@ run_st() {
     # same contract as run_sp: a leading '-' is a mistyped option, not a
     # relation name (vb_tool st -Z printed an empty table, rc=0)
     case "$param" in
-        -*) echo "Error: unknown option '$param' (usage: vb_tool st <relname>)" >&2; return 2 ;;
+        -*) echo "Error: unknown option '$param' (usage: vb_tool st <relname> | <schema.relname>)" >&2; return 2 ;;
         *[\'\"]*) echo "Error: relation name must not contain quotes, got '$param'" >&2; return 2 ;;
     esac
-    
+    # Two accepted forms (2026-12-29 audit). A bare name keeps the original
+    # behaviour, a substring match on relname. A qualified "schema.name" is an
+    # exact match on both parts: it used to be fed to the same substring match,
+    # so "st public.pg_class" looked for a relname containing "public.pg_class"
+    # and always came back empty with rc=0.
+    local _st_where=""
+    case "$param" in
+        *.*)
+            local _st_schema="${param%%.*}" _st_name="${param#*.}"
+            if [ -n "$_st_schema" ] && [ -n "$_st_name" ] && [ "${_st_name#*.}" = "$_st_name" ]; then
+                _st_where="n.nspname = '$_st_schema' and c.relname = '$_st_name'"
+            else
+                echo "Error: expected <relname> or <schema.relname>, got '$param'" >&2
+                return 2
+            fi ;;
+        *)
+            _st_where="c.relname LIKE concat('%', '$param', '%')" ;;
+    esac
+    _st_where="$_st_where and c.relkind in ('r','v')"
+
     psql -d postgres -P footer=off <<EOF
-\set name '$param'
 \echo '=========================='
 \echo 'show table/view from st   '
 \echo '=========================='
-SELECT n.nspname AS "Schema",c.relname,decode(c.relkind,'r','table','v','view') as type FROM pg_class c join pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname LIKE concat('%', :'name', '%') and c.relkind in ('r','v');
+SELECT n.nspname AS "Schema",c.relname,decode(c.relkind,'r','table','v','view') as type FROM pg_class c join pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE $_st_where order by 1,2;
 EOF
-    # same contract as run_sp: say so when nothing matched
-    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.relname like '%' || '$param' || '%' and c.relkind in ('r','v')" 2>/dev/null)" = "0" ]; then
-        echo "(no table or view name matches '$param')" >&2
+    # say so when nothing matched (an empty table with rc=0 cannot be told
+    # apart from "no data")
+    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where $_st_where" 2>/dev/null)" = "0" ]; then
+        echo "(no table or view matches '$param')" >&2
         return 1
     fi
 }
@@ -7976,7 +8002,7 @@ while getopts "a:d:s:t:n:" opt; do
     s) schemaname="$OPTARG" ;;
     t) tablename="$OPTARG" ;;
     n) number="$OPTARG" ;;
-    *) echo "Usage: vb_tool tabsize -n <top_number> [-a all] [-d <database>] [-s <schema>] [-t <table>]" && exit 1 ;;
+    *) echo "Usage: vb_tool tabsize -n <top_number> [-a all] [-d <database>] [-s <schema>] [-t <table>]" && return 2 ;;
   esac
 done
 
@@ -7987,11 +8013,11 @@ tablecondition="AND 1=1"
 if [ -z "$number" ]; then
    echo "Error: required option -n is missing." >&2
    echo "-n number, e.g:-n 5" >&2
-   exit 1
+   return 2
 fi
 case "$number" in ''|*[!0-9]*)
    echo "Error: -n expects a positive integer, got '$number'" >&2
-   exit 1;; esac
+   return 2;; esac
 
 # 检查是否传入参数
 if [ -n "$dbname" ]; then
@@ -8997,11 +9023,11 @@ run_kill_sessions() {
         b) MODE_BLOCKER=1 ;;
         u) CONDITIONS+=("usename = ''$(_sq "$OPTARG")'' and datname not in (''postgres'',''vastbase'',''panweidb'')") ;;
         t) case "$OPTARG" in
-             ''|*[!0-9]*) echo "Error: -t expects seconds (positive integer), got '$OPTARG'" >&2; exit 1 ;;
+             ''|*[!0-9]*) echo "Error: -t expects seconds (positive integer), got '$OPTARG'" >&2; return 2 ;;
            esac
            CONDITIONS+=("EXTRACT(EPOCH FROM (now() - xact_start))>$OPTARG and datname not in (''postgres'',''vastbase'',''panweidb'')") ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
     shift $((OPTIND-1))
@@ -9076,7 +9102,7 @@ EOF
     if [ ${#CONDITIONS[@]} -eq 0 ]; then
       echo "Error: At least one filter condition required"
       kill_help
-      exit 1
+      return 2   # usage error (rc=2 = print help), consistent with the other argument checks
     fi
 
     WHERE_CLAUSE=''
@@ -9223,7 +9249,7 @@ run_asp() {
             *) 
                 echo "Error: Invalid option -$OPTARG"
                 asp_help
-                exit 1
+                return 2
                 ;;
         esac
     done
@@ -9231,7 +9257,7 @@ run_asp() {
     if [[ -z "$query_type" || -z "$begin_time" || -z "$end_time" ]]; then
         echo "Error: type, start time and end time are all required"
         asp_help
-        exit 1
+        return 2
     fi
 
     # Normalize pasted values (Windows CR / IME NBSP) and validate BEFORE any
@@ -9247,15 +9273,15 @@ run_asp() {
     local asp_b asp_e
     if ! asp_b=$(date -d "$begin_time" +%s 2>/dev/null); then
         echo "Error: invalid start time '$begin_time' (expected 'YYYY-MM-DD HH:MM:SS')" >&2
-        exit 1
+        return 2
     fi
     if ! asp_e=$(date -d "$end_time" +%s 2>/dev/null); then
         echo "Error: invalid end time '$end_time' (expected 'YYYY-MM-DD HH:MM:SS')" >&2
-        exit 1
+        return 2
     fi
     if (( asp_e <= asp_b )); then
         echo "Error: end time must be later than start time ('$begin_time' >= '$end_time')" >&2
-        exit 1
+        return 2
     fi
 
     case "$query_type" in
@@ -9274,7 +9300,7 @@ run_asp() {
         *)
             echo "Error: Invalid type '$query_type'"
             asp_help
-            exit 1
+            return 2
             ;;
     esac
 }
@@ -10808,8 +10834,8 @@ run_dead_tups() {
         d) db_param="$OPTARG" ;;
         s) CONDITIONS+=("and n.nspname = '$OPTARG'") ;;
         t) CONDITIONS+=("and c.relname = '$OPTARG'") ;;
-        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
-        :) echo "Option -$OPTARG requires argument" >&2; exit 1 ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+        :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
     shift $((OPTIND-1))
@@ -10818,7 +10844,7 @@ run_dead_tups() {
     if [ -z "$db_param" ]; then
         echo "Error: -d parameters required" >&2
         dead_tups_help
-        exit 1
+        return 2   # usage error: -d required
     fi
 
     WHERE_CLAUSE=''
@@ -10910,7 +10936,7 @@ run_workload() {
             *)
                 echo "Error: Invalid option or parameter '$1'" >&2
                 workload_help
-                exit 1
+                return 2
                 ;;
         esac
     done
@@ -10918,7 +10944,7 @@ run_workload() {
     if [ -z "$action" ]; then
         echo "Error: workload requires begin/end parameter" >&2
         workload_help
-        exit 1
+        return 2
     fi
     
     case "$action" in
@@ -11693,7 +11719,7 @@ EOF
         *)
             echo "Error: Invalid parameter '$action'. Use 'begin' or 'end'." >&2
             workload_help
-            exit 1
+            return 2
             ;;
     esac
 }
@@ -11720,8 +11746,8 @@ run_collect_log(){
 			n) max_xlog="$OPTARG" ;;
             u) db_user="${OPTARG//[[:space:]]/}" ;;
             z) backup_path="$OPTARG" ; path_is_default=false ;;
-		   \?) echo "Invalid option: -$OPTARG" >&2; collect_log_help; exit 1 ;;
-            :) echo "Option -$OPTARG requires argument" >&2; collect_log_help; exit 1 ;;
+		   \?) echo "Invalid option: -$OPTARG" >&2; collect_log_help; return 2 ;;
+            :) echo "Option -$OPTARG requires argument" >&2; collect_log_help; return 2 ;;
         esac
     done
     # --- Input Validation ---
@@ -11737,19 +11763,19 @@ run_collect_log(){
     if [[ -z "$begin_time" || -z "$end_time" ]]; then
         echo "Error: -b and -e must be given together (or both omitted for the last 2 hours)"
         collect_log_help
-        exit 1
+        return 2
     fi
 	
 	if [[ ! "$max_xlog" =~ ^[0-9]+$ ]] || [ "$max_xlog" -lt 0 ] || [ "$max_xlog" -gt 1024 ]; then
         echo "Error: -n (max xlog count) must be an integer between 0 and 1024"
 		collect_log_help
-        exit 1
+        return 2
     fi
 	
     if [[ ! -d "$backup_path" ]] && [[ "$path_is_default" = false ]]; then
         echo "Error: Path '$backup_path' does not exist or is not a directory."
 		collect_log_help
-        exit 1
+        return 1
     fi
     # Normalize pasted values (Windows CR / IME NBSP) before parsing.
     begin_time="${begin_time//$'\xc2\xa0'/ }"
@@ -11759,9 +11785,9 @@ run_collect_log(){
     end_time="${end_time#"${end_time%%[![:space:]]*}"}"
     end_time="${end_time%"${end_time##*[![:space:]]}"}"
     # Normalize time format and validate chronological order
-    begin_time=$(date -d "$begin_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid start time format"; exit 1; }
-    end_time=$(date -d "$end_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid end time format"; exit 1; }
-    [[ $(date -d "$begin_time" +%s) -le $(date -d "$end_time" +%s) ]] || { echo "Error: Start time must be earlier than end time"; exit 1; }
+    begin_time=$(date -d "$begin_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid start time format"; return 2; }
+    end_time=$(date -d "$end_time" +'%Y-%m-%d %H:%M:%S' 2>/dev/null) || { echo "Error: Invalid end time format"; return 2; }
+    [[ $(date -d "$begin_time" +%s) -le $(date -d "$end_time" +%s) ]] || { echo "Error: Start time must be earlier than end time"; return 2; }
     
 	 # --- System Log Collection (Messages & Cron) ---
      # Strategy: Calculate independent adjusted end-times for different log types 
@@ -11770,12 +11796,12 @@ run_collect_log(){
         if [[ -z "$db_user" ]]; then
             echo "Error: Running as root requires -u <database_user>"
 			collect_log_help
-            exit 1
+            return 2
         fi
 		
 		if ! id "$db_user" >/dev/null 2>&1; then
             echo "Error: System user '$db_user' does not exist."
-            exit 1
+            return 1
         fi
 
         local logname="vblog_$(date +%Y%m%d_%H%M%S)"
@@ -11826,7 +11852,7 @@ run_collect_log(){
         script_path=$(realpath "$(command -v -- "$0" 2>/dev/null || printf '%s' "$0")" 2>/dev/null)
         if [ -z "$script_path" ] || [ ! -f "$script_path" ]; then
             echo "Error: cannot resolve vb_tool script path (invoked as '$0')" >&2
-            exit 1
+            return 1
         fi
         su - "$db_user" -c "export EXISTING_LOGNAME='$logname'; $script_path $quoted_args"
         exit $?
@@ -11851,7 +11877,7 @@ run_collect_log(){
         *)
             echo "Error: Invalid type '$collect_type'"
             collect_log_help
-            exit 1
+            return 2
             ;;
     esac
 }
@@ -13370,15 +13396,15 @@ run_stack() {
     done
     if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
         echo "Error: -P must be a valid port number (1-65535)" >&2
-        return 1
+        return 2
     fi
     if ! [[ "$samples" =~ ^[0-9]+$ ]] || [ "$samples" -lt 1 ] || [ "$samples" -gt 50 ]; then
         echo "Error: -n (sample count) must be an integer between 1 and 50" >&2
-        return 1
+        return 2
     fi
     if ! [[ "$delay" =~ ^[0-9]+$ ]] || [ "$delay" -lt 1 ] || [ "$delay" -gt 3600 ]; then
         echo "Error: -d (interval seconds) must be an integer between 1 and 3600" >&2
-        return 1
+        return 2
     fi
     command -v vb_ctl >/dev/null 2>&1 || { echo "Error: vb_ctl not found in PATH" >&2; return 1; }
 
@@ -30445,7 +30471,7 @@ local output_to_file=0
                 ;;
             -*)
                 echo "Unknown option: $1" >&2
-                return 1
+                return 2
                 ;;
             *)
                 if [[ -z "$unique_id" ]]; then
@@ -50510,11 +50536,43 @@ _vb_arg_gate() {
     # the word help is help, never data -- checked BEFORE the arity table so it
     # covers every command, listed or not: vb_tool stack help used to take 3
     # real stack samples of the instance and leave a file in the cwd.
-    if [ "${1:-}" = "help" ] && [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
-        if declare -F "$helpfn" >/dev/null 2>&1; then "$helpfn"; else show_list; fi
-        exit 0
+    #
+    # -h / -help / --help as the FIRST word are handled here too, for every
+    # command in the table. The per-command dispatch branches test "$2" for
+    # these, but the gate runs first: for a command capped at 0 positional
+    # arguments (mem, net, repl, lockchain, lock_details, xloghc) the gate
+    # counted the option itself as an unexpected argument, printed an error
+    # line in front of the help and exited 2 (regression introduced with the
+    # gate; original behaviour rc=0). Help exits 0 with no error line.
+    if [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] && declare -F "$helpfn" >/dev/null 2>&1; then
+        case "${1:-}" in
+            # the three classic option spellings are help for every command
+            -h|-help|--help)
+                "$helpfn"
+                exit 0 ;;
+        esac
     fi
     local max; max=$(_vb_arg_gate_max "$cmd")
+    # The bare word "help" is help for every command EXCEPT the pass-through
+    # wrappers, whose whole argument list is parsed by an embedded tool and is
+    # therefore not this layer's to intercept (a word that is meaningful to the
+    # embedded tool must never be swallowed here). Those four are fixed by
+    # construction -- they exist to wrap an embedded tool -- and all four
+    # already answer the word correctly on their own ("Unknown command: help",
+    # the argparse usage).
+    # Everywhere else the word used to be taken as DATA and did real work:
+    # vb_tool stack help took stack samples of the instance, collect_log help
+    # collected logs, as help ran with pid=help, tps help printed 30000 lines,
+    # sp/st/sqlstat queried for a GUC/table named "help" and reported an empty
+    # table with rc=0.
+    case "$cmd" in
+        analyze_log|analyze_log_v2|iodiag|netdiag) ;;
+        *)
+            if [ "${1:-}" = "help" ] && [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] && declare -F "$helpfn" >/dev/null 2>&1; then
+                "$helpfn"
+                exit 0
+            fi ;;
+    esac
     [ "$max" -lt 0 ] && return 0
     # se has two shapes with different arity: `se <event>` (1) and `se -l [kw]` (2)
     if [ "$cmd" = "se" ] && [ "${1:-}" != "-l" ] && [ "${1:-}" != "--list" ]; then
@@ -50714,10 +50772,14 @@ fi
             exit 0
         fi
         run_redundant_index "${@:2}"
-rc=$?
-if [ "$rc" -ne 0 ]; then
-    exit "$rc"
-fi
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # usage error (rc=2) prints the help; a data error (rc=1) speaks for itself
+            if [ "$rc" -ne 1 ]; then
+                index_check_help
+            fi
+            exit "$rc"
+        fi
         ;;
     tabstat)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
@@ -50727,7 +50789,7 @@ fi
         if [ -z "$2" ] || [ -z "$3" ]; then
             echo "Error: tabstat requires database, schema, and table parameters" >&2
             tabstat_help
-            exit 1
+            exit 2   # usage error
         fi
         run_tabstat "${@:2}"
         rc=$?
@@ -50749,7 +50811,7 @@ fi
         if [ -z "$2" ]; then
             echo "Error: tabsize requires a top number or database/schema/table parameters" >&2
             tabsize_help
-            exit 1
+            exit 2   # usage error
         fi
         run_tabsize "${@:2}"
         rc=$?
@@ -50943,7 +51005,14 @@ fi
             exit 0
         fi
         run_vtop "${@:2}"
-        exit $?   # same as osw: an argument error used to exit 0
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # usage error (rc=2) prints the help; a data error (rc=1) speaks for itself
+            if [ "$rc" -ne 1 ]; then
+                vtop_help
+            fi
+            exit "$rc"
+        fi
         ;;
     lockchain)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
@@ -51088,7 +51157,7 @@ fi
         if [ -z "$2" ] || [ -z "$3" ]; then
             echo "Error: relxlog requires START_WAL and END_WAL parameters" >&2
             relxlog_help
-            exit 1
+            exit 2   # usage error
         fi
         run_relxlog "$2" "$3" "$4"
         rc=$?
@@ -51110,7 +51179,7 @@ fi
         if [ -z "$2" ] || [ -z "$3" ]; then
             echo "Error: xlogcom requires START_WAL and END_WAL parameters" >&2
             xlogcom_help
-            exit 1
+            exit 2   # usage error
         fi
         run_xlogcom "$2" "$3" "$4" 
         rc=$?
@@ -51149,7 +51218,7 @@ fi
         if [ -z "$2" ]; then
             echo "Error: asp requires a type parameter" >&2
             asp_help
-            exit 1
+            exit 2   # usage error
         fi
         run_asp "${@:2}"
         rc=$?
@@ -51288,10 +51357,17 @@ fi
             exit 0
         fi
         run_osw "${@:2}"
-        # propagate the runner's status: `vb_tool osw abc 1` printed "Error:
+        rc=$?
+        # propagate the runner's status (vb_tool osw abc 1 printed "Error:
         # interval must be a positive integer" and still exited 0, so a cron
-        # wrapper could not tell the capture never started (2026-12-29 audit)
-        exit $?
+        # wrapper could not tell the capture never started), and follow the
+        # common contract: a usage error (rc=2) also prints the help.
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -ne 1 ]; then
+                osw_help
+            fi
+            exit "$rc"
+        fi
         ;;
     collect_log)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
