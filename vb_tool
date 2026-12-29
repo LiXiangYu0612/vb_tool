@@ -1306,24 +1306,6 @@ run_flamegraph() {
     local DETAIL=0
     local STRICT=0
     local KEEP_DATA=0
-    # ★每次运行独立子目录 (2026-11-26 复核): 固定 /tmp/perf.data 会被并发会话
-    #   互相覆盖; 上次以 root 跑过的残留 perf.data 属主 root, vastbase 的 perf
-    #   record 打不开且 rm 不掉, 故障持续。产物路径形态不变(仍在 /tmp 下)。
-    local OUTPUT_DIR=/tmp/vb_flame_$(date +'%Y%m%d_%H%M%S').$$
-    mkdir -p "$OUTPUT_DIR" || { echo "Error: cannot create $OUTPUT_DIR" >&2; return 1; }
-    local TS=$(date +'%Y%m%d_%H%M%S')
-    local SVG_FILE="$OUTPUT_DIR/perf_$TS.svg"
-    local SCRIPT_FILE="$OUTPUT_DIR/perf_$TS.script.txt"
-    local REPORT_FILE="$OUTPUT_DIR/perf_$TS.report.txt"
-    local TAR_FILE="$OUTPUT_DIR/perf_$TS.tar.gz"
-    local FLAMEGRAPH_DIR
-    FLAMEGRAPH_DIR=$(mktemp -d /tmp/flamegraph_tools_XXXXXX)
-
-    # ---------- cleanup on exit ----------
-    # trap 清工具目录与可能残留的 perf.data; OUTPUT_DIR(含成功交付物)保留,
-    # 失败路径可能留下带部分产物的子目录——按运行命名隔离, 无害
-    trap "rm -rf '$FLAMEGRAPH_DIR'" RETURN
-
     # ---------- parse options ----------
     local OPTIND=1
     while getopts "p:t:s:ckS" opt; do
@@ -1340,6 +1322,13 @@ run_flamegraph() {
                 ;;
         esac
     done
+    # leftover arguments are a usage error: getopts stops at the first bare
+    # word, so everything after it was silently dropped and the command ran
+    # with defaults (2026-12-29 audit).
+    if [ $# -ge $OPTIND ]; then
+        echo "Error: unexpected argument(s) '${*:OPTIND}' (see vb_tool flamegraph -h)" >&2
+        return 2
+    fi
 
     if ! [[ "$SLEEP" =~ ^[0-9]+$ ]] || [ "$SLEEP" -lt 1 ]; then
         echo "Error: -s must be a positive integer" >&2
@@ -1348,7 +1337,7 @@ run_flamegraph() {
 
     if [ -n "$PID" ] && ! [[ "$PID" =~ ^[0-9]+$ ]]; then
         echo "Error: -p must be a numeric PID" >&2
-        return 1
+        return 2   # usage error (same as -t)
     fi
     if [ -n "$TID" ] && ! [[ "$TID" =~ ^[0-9]+$ ]]; then
         echo "Error: -t must be a numeric TID" >&2
@@ -1366,6 +1355,34 @@ run_flamegraph() {
         echo "Error: /proc/$PID not found" >&2
         return 1
     fi
+
+    # ★先校验参数, 再建目录 (2026-12-29 审计): OUTPUT_DIR 的 mkdir 与工具目录的 mktemp
+    #   原先位于选项解析之前, 任何参数错误都会在 /tmp 留下一个空的 vb_flame_* 目录
+    #   (工具目录有 trap RETURN 兜底, OUTPUT_DIR 没有)。
+
+    # ★每次运行独立子目录 (2026-11-26 复核): 固定 /tmp/perf.data 会被并发会话
+    #   互相覆盖; 上次以 root 跑过的残留 perf.data 属主 root, vastbase 的 perf
+    #   record 打不开且 rm 不掉, 故障持续。产物路径形态不变(仍在 /tmp 下)。
+    local OUTPUT_DIR=/tmp/vb_flame_$(date +'%Y%m%d_%H%M%S').$$
+    mkdir -p "$OUTPUT_DIR" || { echo "Error: cannot create $OUTPUT_DIR" >&2; return 1; }
+    local TS=$(date +'%Y%m%d_%H%M%S')
+    local SVG_FILE="$OUTPUT_DIR/perf_$TS.svg"
+    local SCRIPT_FILE="$OUTPUT_DIR/perf_$TS.script.txt"
+    local REPORT_FILE="$OUTPUT_DIR/perf_$TS.report.txt"
+    local TAR_FILE="$OUTPUT_DIR/perf_$TS.tar.gz"
+    local FLAMEGRAPH_DIR
+    FLAMEGRAPH_DIR=$(mktemp -d /tmp/flamegraph_tools_XXXXXX)
+
+    # ---------- cleanup on exit ----------
+    # trap 清工具目录与可能残留的 perf.data; OUTPUT_DIR(含成功交付物)保留,
+    # 失败路径可能留下带部分产物的子目录——按运行命名隔离, 无害
+    #
+    # ★空产物目录不保留 (2026-12-29 审计): 一个"带部分产物"的目录对排障有用,
+    #   但采集在写出任何文件之前就失败时 (非 root 采不到、perf 起不来、依赖缺失),
+    #   留下的是一个完全空的 vb_flame_<时间戳> 目录——每次失败一个, 逐渐堆积。
+    #   返回时若 OUTPUT_DIR 为空则删除; 有文件 (成功交付物或部分产物) 一律保留。
+    trap "rm -rf '$FLAMEGRAPH_DIR'; rmdir '$OUTPUT_DIR' 2>/dev/null" RETURN
+
 
     # ---------- check dependencies ----------
     if ! command -v perf >/dev/null 2>&1; then
@@ -5682,6 +5699,13 @@ run_show_privilege() {
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
+    # leftover arguments are a usage error: getopts stops at the first bare
+    # word, so everything after it was silently dropped and the command ran
+    # with defaults (2026-12-29 audit).
+    if [ $# -ge $OPTIND ]; then
+        echo "Error: unexpected argument(s) '${*:OPTIND}' (see vb_tool priv -h)" >&2
+        return 2
+    fi
 
     if [ -z "$db_param" ]; then
         echo "Error: -d parameters required" >&2
@@ -5881,6 +5905,13 @@ run_redundant_index() {
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
+    # leftover arguments are a usage error: getopts stops at the first bare
+    # word, so everything after it was silently dropped and the command ran
+    # with defaults (2026-12-29 audit).
+    if [ $# -ge $OPTIND ]; then
+        echo "Error: unexpected argument(s) '${*:OPTIND}' (see vb_tool index_check -h)" >&2
+        return 2
+    fi
 
     if [ -z "$db_name" ] ; then
         echo "Error: -d (database) parameters are required" >&2
@@ -6072,6 +6103,13 @@ run_tabstat() {
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
+    # leftover arguments are a usage error: getopts stops at the first bare
+    # word, so everything after it was silently dropped and the command ran
+    # with defaults (2026-12-29 audit).
+    if [ $# -ge $OPTIND ]; then
+        echo "Error: unexpected argument(s) '${*:OPTIND}' (see vb_tool tabstat -h)" >&2
+        return 2
+    fi
 
     if [ -z "$db_name" ] || [ -z "$schema_name" ] || [ -z "$table_name" ]; then
         echo "Error: -d (database), -s (schema), and -t (table) parameters are required" >&2
@@ -6801,8 +6839,8 @@ run_wdr_topsql() {
                 return 2
                 ;;
             *)
-                shift
-                ;;
+                echo "Error: unknown option or argument '$1' (see vb_tool wdr_topsql -h)" >&2
+                return 2 ;;
         esac
     done
     
@@ -7316,8 +7354,8 @@ run_wdr_event() {
                 return 2
                 ;;
             *)
-                shift
-                ;;
+                echo "Error: unknown option or argument '$1' (see vb_tool wdr_event -h)" >&2
+                return 2 ;;
         esac
     done
     
@@ -7753,7 +7791,7 @@ run_as() {
     if [ -z "$pid" ]; then
         echo "Error: Please specify <vastbase_pid>" >&2
         as_help
-        exit 1
+        exit 2   # usage error
     fi
 # psa_flag:  Version identifier for the `pg_stat_activity` table.
 # The version is determined by the presence of specific columns.
@@ -7921,7 +7959,7 @@ run_sp() {
     if [ -z "$param" ]; then
         echo "Error: sp param" >&2
         sp_help
-        exit 1
+        exit 2   # usage error
     fi
     # a leading dash is a mistyped option, not a GUC name: vb_tool sp -Z used
     # to query name LIKE the pattern and print an EMPTY table with rc=0, which
@@ -7952,7 +7990,7 @@ run_st() {
     if [ -z "$param" ]; then
         echo "Error: st relname" >&2
         st_help
-        exit 1
+        exit 2   # usage error
     fi
     # same contract as run_sp: a leading '-' is a mistyped option, not a
     # relation name (vb_tool st -Z printed an empty table, rc=0)
@@ -8005,6 +8043,13 @@ while getopts "a:d:s:t:n:" opt; do
     *) echo "Usage: vb_tool tabsize -n <top_number> [-a all] [-d <database>] [-s <schema>] [-t <table>]" && return 2 ;;
   esac
 done
+# leftover arguments are a usage error: getopts stops at the first bare
+# word, so everything after it was silently dropped and the command ran
+# with defaults (2026-12-29 audit).
+if [ $# -ge $OPTIND ]; then
+    echo "Error: unexpected argument(s) '${*:OPTIND}' (see vb_tool tabsize -h)" >&2
+    return 2
+fi
 
 dbcondition="AND 1=1"
 schemacondition="AND 1=1"
@@ -10840,6 +10885,13 @@ run_dead_tups() {
     done
     shift $((OPTIND-1))
     PSQL_OPTS=("$@")
+    # The leftover words are not used anywhere below (unlike run_kill_sessions,
+    # which really forwards them to psql), so they can only be a mistake:
+    # "dead_tups -d postgres xyz" ignored xyz and printed a full report with rc=0.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool dead_tups -h)" >&2
+        return 2
+    fi
 
     if [ -z "$db_param" ]; then
         echo "Error: -d parameters required" >&2
@@ -11750,6 +11802,16 @@ run_collect_log(){
             :) echo "Option -$OPTARG requires argument" >&2; collect_log_help; return 2 ;;
         esac
     done
+    # No positional arguments exist: the type is -g (all), default self. getopts
+    # STOPS at the first bare word, so every option after it was silently dropped
+    # and the command ran with defaults -- "collect_log self -n abc" ignored -n
+    # and started a real collection (2026-12-29 audit). Anything getopts did not
+    # consume is therefore a usage error, reported before any work is done.
+    if [ $# -ge $OPTIND ]; then
+        echo "Error: unexpected argument(s) '${*:OPTIND}' (collect_log takes options only; cluster mode is -g)" >&2
+        collect_log_help
+        return 2
+    fi
     # --- Input Validation ---
     # No window given: default to the last 2 hours (begin = now-2h, end = now).
     if [[ -z "$begin_time" && -z "$end_time" ]]; then
@@ -50519,7 +50581,9 @@ vb_tool_completion_install() {
 _vb_arg_gate_max() {
     case "$1" in
         mem|net|repl|lockchain|lock_details|xloghc)                          echo 0 ;;
-        lsds)                                                                  echo 1 ;;   # [--raw]
+        # lsds takes exactly one optional word, --raw. Any other bare word used to be
+        # passed through and ignored ("lsds xyz" printed the normal table, rc=0).
+        lsds)                                                                  echo 1 ;;
         sp|st|sqlstat)                                                       echo 1 ;;
         slow|tps)                                                             echo -1 ;;  # parse their own -b/-e(/-n) strictly
         se)                                                                   echo 2 ;;
@@ -50577,6 +50641,25 @@ _vb_arg_gate() {
     # se has two shapes with different arity: `se <event>` (1) and `se -l [kw]` (2)
     if [ "$cmd" = "se" ] && [ "${1:-}" != "-l" ] && [ "${1:-}" != "--list" ]; then
         max=1
+    fi
+    # lsds: the single allowed positional argument is the literal --raw.
+    # (lsds has no lsds_help function -- its help is inline in the dispatch -- so the
+    # generic help-option recognition above does not cover it; handle it here first.)
+    if [ "$cmd" = "lsds" ]; then
+        # "lsds help" used to be taken as data and print the device table (rc=0);
+        # the dispatch prints the inline help for -h, so rewrite the word to it.
+        case "${1:-}" in
+            -h|-help|--help) return 0 ;;
+            help)
+                echo "Usage: vb_tool lsds [--raw]"
+                echo "Description: list block devices and metadata"
+                echo "Options: --raw  pipe-separated raw output, one line per device (default: formatted table)"
+                exit 0 ;;
+        esac
+    fi
+    if [ "$cmd" = "lsds" ] && [ $# -eq 1 ] && [ "${1:-}" != "--raw" ]; then
+        echo "Error: unexpected argument '$1' for 'lsds' (the only option is --raw; see vb_tool lsds -h)" >&2
+        exit 2
     fi
     [ "$#" -le "$max" ] && return 0
     local extra="${@:$((max+1))}"
