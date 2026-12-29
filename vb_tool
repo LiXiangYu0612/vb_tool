@@ -615,10 +615,14 @@ redo_help() {
 
 slow_help() {
     echo "Options for slow:"
-    echo "  Usage: vb_tool slow"
+    echo "  Usage: vb_tool slow [-b <begin>] [-e <end>] [-n <top_n>]"
     echo "  Description: display top slow sql Information"
     echo "  -P <port>: database port (default: current \$PGPORT)"
-    echo "  Interactive Flow (empty input takes the default):"
+    echo "  Options (date format YYYY-MM-DD; a given value skips its prompt):"
+    echo "    -b: begin date"
+    echo "    -e: end date"
+    echo "    -n: top N (positive integer)"
+    echo "  Interactive Flow (no options given; empty input takes the default):"
     echo "    1. begin date: (Default: now-5min, truncated to minute)"
     echo "    2. end date:   (Default: now+1min, truncated to minute)"
     echo "    3. top N:      (Default: 10)"
@@ -800,11 +804,14 @@ wdr_topsql_help() {
 
 tps_help() {
     echo "Options for tps:"
-    echo "  Usage: vb_tool tps"
+    echo "  Usage: vb_tool tps [-b <begin>] [-e <end>]"
     echo "  Description: Statistics for Total Transactions and TPS via interactive prompts"
     echo "  -P <port>: database port (default: current \$PGPORT)"
+    echo "  Options (date format YYYY-MM-DD; a given value skips its prompt):"
+    echo "    -b: begin date"
+    echo "    -e: end date"
     echo ""
-    echo "  Interactive Flow:"
+    echo "  Interactive Flow (no options given):"
     echo "    1. please input begin date:  (Format: YYYY-MM-DD, Default: 2000-01-01)"
     echo "    2. please input end date:    (Format: YYYY-MM-DD, Default: trunc(sysdate)+1)"
     echo ""
@@ -826,13 +833,35 @@ run_tps() {
     # historical breakage). Terminal -> psql -f (stdin stays the tty, real
     # prompts); piped/cron -> no prompt lines + empty -v defaults (the SQL
     # coalesce then applies the documented defaults).
-    local _vb_sql _vb_pv="" _vb_rc
+    # -b/-e on the command line (2026-12-29 audit): like run_slow, they used to
+    # be dropped silently and the default window (2000-01-01 .. tomorrow) was
+    # reported instead -- about 30000 ten-minute buckets, nearly all zero.
+    local _vb_b="" _vb_e="" _vb_pv="" _vb_sql _vb_rc _vb_cli=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
+            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
+            --) shift; break ;;
+            -*) echo "Error: unknown option '$1' (usage: vb_tool tps [-b <begin>] [-e <end>])" >&2; return 2 ;;
+            *)  echo "Error: unexpected argument '$1' (usage: vb_tool tps [-b <begin>] [-e <end>])" >&2; return 2 ;;
+        esac
+    done
+    [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
+    [ -n "$_vb_b$_vb_e" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_tps.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
     {
-        [ -t 0 ] && printf '\\prompt %s\n' "'please input begin date: ' begin_date" "'please input end date: ' end_date"
+        [ -t 0 ] && [ "$_vb_cli" = "0" ] && printf '\\prompt %s\n' "'please input begin date: ' begin_date" "'please input end date: ' end_date"
         cat <<'VBTPSQLEOF'
-\echo 'default begin date is 2000-01-01; default end date is tomorrow 00:00:00'
+\set QUIET on
+\pset format unaligned
+\pset tuples_only on
+\pset footer off
+select 'begin date : ' || coalesce(nullif(:'begin_date',''), '2000-01-01  (default)')
+union all select 'end date   : ' || coalesce(nullif(:'end_date',''), to_char(trunc(now()+1),'yyyy-mm-dd') || '  (default)');
+\pset format aligned
+\pset tuples_only off
+\set QUIET off
 select time_range,total_trans,tps from
 (select st_timestamp, to_char(st_timestamp, 'mmdd hh24:mi:ss') || '--' || COALESCE(to_char(lead(st_timestamp) OVER (ORDER BY st_timestamp), 'mmdd hh24:mi:ss'),to_char(now(),'mmdd hh24:mi:ss')) time_range,
     trunc(extract(epoch FROM (COALESCE(lead(st_timestamp) OVER (ORDER BY st_timestamp), now()) - st_timestamp))) el,
@@ -843,7 +872,11 @@ select time_range,total_trans,tps from
  order by st_timestamp;
 VBTPSQLEOF
     } > "$_vb_sql"
-    [ -t 0 ] || _vb_pv="-v begin_date= -v end_date="
+    if [ "$_vb_cli" = "1" ]; then
+        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e"
+    elif [ ! -t 0 ]; then
+        _vb_pv="-v begin_date= -v end_date="
+    fi
     psql $_vb_pv -d postgres -P footer=off -f "$_vb_sql"
     _vb_rc=$?
     rm -f "$_vb_sql"
@@ -4627,16 +4660,59 @@ run_recover_table() {
         exit 1
     fi
     
+    # -n must be >= 1: 0 passed the "is it an integer" test and then ran the
+    # per-page loop as 0..0, i.e. ONE tuple per page instead of 300, producing a
+    # silently incomplete recovery table (2026-12-29 audit). Max tuples a page
+    # can hold is bounded by the smallest tuple size, so cap at a generous value.
     case "${rows_per_page:-}" in ''|*[!0-9]*)
         echo "Error: -n expects a positive integer, got '${rows_per_page:-}'" >&2
-        exit 1;; esac
+        exit 1;;
+        0)
+        echo "Error: -n expects a positive integer (>= 1), got '0' -- 0 would copy only one tuple per page" >&2
+        exit 1;;
+        *)
+        if [ "$rows_per_page" -gt 20000 ]; then
+            echo "Error: -n expects 1..20000, got '$rows_per_page'" >&2
+            exit 1
+        fi ;;
+    esac
+    # ---- guards (2026-12-29 audit). recover_table WRITES into the target
+    # database: it creates <table>_recover_<timestamp> and copies the table row
+    # by row. It used to start on anything that looked like a name, including
+    # system catalogs: "recover_table -d postgres -s public -t pg_class" went
+    # straight to "Starting table recovery". Three checks before the first write:
+    #   1. never a system schema (pg_catalog / information_schema / dbe_perf ...):
+    #      catalog rows are not user data
+    #   2. the target relation must exist and be an ordinary table
+    #   3. a standby cannot create the output table
+    # VB_RECOVER_FORCE=1 skips check 1 only; the other two are hard errors.
+    local _rt_schema _rt_table _rt_schema_esc _rt_table_esc _rt_kind
+    _rt_schema=${schema_name//\'/\'\'}
+    _rt_table=${table_name//\'/\'\'}
+    _rt_schema_esc=${schema_name//\'/}
+    _rt_table_esc=${table_name//\'/}
+    case "$schema_name" in
+        pg_catalog|information_schema|snapshot|dbe_perf|dbe_sql_util|cstore|pkg_service|blockchain|db4ai|sqladvisor|pmk|dbe_pldebugger|dbe_pldeveloper|pkg_util|pg_toast)
+            if [ "${VB_RECOVER_FORCE:-0}" != "1" ]; then
+                echo "Error: refusing to recover from system schema '$schema_name' (catalog rows are not user data)." >&2
+                echo "       If this is really intended, set VB_RECOVER_FORCE=1." >&2
+                exit 2
+            fi ;;
+    esac
+    _rt_kind=$(PGCONNECT_TIMEOUT=10 psql -d "$db_name" -tAq -c "select coalesce((select c.relkind from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='$_rt_schema_esc' and c.relname='$_rt_table_esc' limit 1),'')" 2>&1) \
+        || { echo "Error: cannot reach database '$db_name': $_rt_kind" >&2; exit 1; }
+    case "$_rt_kind" in
+        '') echo "Error: table '${schema_name}.${table_name}' does not exist in database '$db_name'" >&2; exit 1 ;;
+        r) ;;
+        *)  echo "Error: '${schema_name}.${table_name}' is not an ordinary table (relkind='$_rt_kind'); only ordinary tables can be recovered this way" >&2; exit 2 ;;
+    esac
+    if [ "$(PGCONNECT_TIMEOUT=10 psql -d "$db_name" -tAq -c 'select pg_is_in_recovery()' 2>/dev/null)" = "t" ]; then
+        echo "Error: database '$db_name' is in recovery (standby): the recovery table cannot be created there. Run against the primary." >&2
+        exit 1
+    fi
     echo "Starting table recovery: database=$db_name, schema=$schema_name, table=$table_name, rows_per_page=$rows_per_page"
-    # ★标识符单引号转义 (2026-11-26 复核): DO 块里 '$schema_name' 字面量遇引号即
-    #   语法错误整个命令不可用; 恢复表名后缀升到微秒精度(原 hh24miss 同秒重跑会
-    #   CREATE TABLE IF NOT EXISTS 静默并入上一轮的表, 两批数据混在一起)
-    local _rt_schema=${schema_name//\'/\'\'}
-    local _rt_table=${table_name//\'/\'\'}
-
+    # the DO block below embeds the two names as single-quoted literals: a quote in the
+    # name must be doubled or the whole statement is a syntax error.
     psql -d "$db_name" <<EOF
 DO \$\$
 DECLARE
@@ -7632,6 +7708,21 @@ _run_as_entry() {
     local port="${PGPORT:-5432}"
     local pid="${1:-}"
     local prc=0
+    # an EXPLICIT pid must be a number and a live process: vb_tool as -Z used to
+    # print vastbase pid=-Z and then a full report for whatever the port
+    # resolved to, rc=0 (2026-12-29 audit) -- the reader trusted a pid that
+    # was never checked. Empty means "auto-resolve from the port", kept below.
+    if [ -n "$pid" ]; then
+        case "$pid" in
+            ''|*[!0-9]*)
+                echo "Error: vastbase pid must be a number, got '$pid' (usage: vb_tool as [vastbase_pid]; omit to auto-resolve from \$PGPORT)" >&2
+                return 2 ;;
+        esac
+        if [ ! -d "/proc/$pid" ]; then
+            echo "Error: no such process: pid $pid" >&2
+            return 1
+        fi
+    fi
     if [ -z "$pid" ]; then
         pid=$(_as_find_pid_by_port "$port")
         prc=$?
@@ -7825,6 +7916,14 @@ run_sp() {
         sp_help
         exit 1
     fi
+    # a leading dash is a mistyped option, not a GUC name: vb_tool sp -Z used
+    # to query name LIKE the pattern and print an EMPTY table with rc=0, which
+    # reads as no-such-parameter (2026-12-29 audit). A quote would also break the
+    # \set below, so both are rejected up front with rc=2.
+    case "$param" in
+        -*) echo "Error: unknown option '$param' (usage: vb_tool sp <guc>)" >&2; return 2 ;;
+        *[\'\"]*) echo "Error: guc name must not contain quotes, got '$param'" >&2; return 2 ;;
+    esac
     
     psql -d postgres -P footer=off <<EOF
 \set name '$param'
@@ -7833,6 +7932,12 @@ run_sp() {
 \echo '=========================='
 SELECT name,decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) setting,context,short_desc FROM pg_settings WHERE name LIKE concat('%', :'name', '%');
 EOF
+    # an empty table with rc=0 cannot be told apart from "no data"; say that
+    # nothing matched (2026-12-29 audit)
+    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_settings where name like '%' || '$param' || '%'" 2>/dev/null)" = "0" ]; then
+        echo "(no parameter name matches '$param')" >&2
+        return 1
+    fi
 }
 
 run_st() {
@@ -7842,6 +7947,12 @@ run_st() {
         st_help
         exit 1
     fi
+    # same contract as run_sp: a leading '-' is a mistyped option, not a
+    # relation name (vb_tool st -Z printed an empty table, rc=0)
+    case "$param" in
+        -*) echo "Error: unknown option '$param' (usage: vb_tool st <relname>)" >&2; return 2 ;;
+        *[\'\"]*) echo "Error: relation name must not contain quotes, got '$param'" >&2; return 2 ;;
+    esac
     
     psql -d postgres -P footer=off <<EOF
 \set name '$param'
@@ -7850,6 +7961,11 @@ run_st() {
 \echo '=========================='
 SELECT n.nspname AS "Schema",c.relname,decode(c.relkind,'r','table','v','view') as type FROM pg_class c join pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname LIKE concat('%', :'name', '%') and c.relkind in ('r','v');
 EOF
+    # same contract as run_sp: say so when nothing matched
+    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.relname like '%' || '$param' || '%' and c.relkind in ('r','v')" 2>/dev/null)" = "0" ]; then
+        echo "(no table or view name matches '$param')" >&2
+        return 1
+    fi
 }
 
 run_tabsize(){
@@ -8047,15 +8163,42 @@ run_slow() {
     # same \prompt/terminal contract as run_tps: -f keeps psql stdin = tty on
     # interactive runs (real prompts); piped/cron runs get no prompts and
     # empty -v defaults (SQL falls back to last-5-min/top10 defaults)
-    local _vb_sql _vb_pv="" _vb_rc
+    #
+    # -b/-e/-n on the command line (2026-12-29 audit): they used to be SILENTLY
+    # DROPPED -- run_slow parsed nothing, so vb_tool slow -b 2026-12-01 -e
+    # 2026-12-02 printed "Default begin date: trunc(now()-5/24/60)" and reported
+    # the last five minutes with rc=0. Given on the command line they now feed
+    # the same psql variables the prompts would, and no prompt is issued.
+    local _vb_b="" _vb_e="" _vb_n="" _vb_pv="" _vb_sql _vb_rc _vb_cli=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
+            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
+            -n) [ $# -ge 2 ] || { echo "Error: -n requires a value (top N)" >&2; return 2; }
+                case "$2" in ''|*[!0-9]*) echo "Error: -n expects a positive integer, got '$2'" >&2; return 2 ;; esac
+                _vb_n="$2"; shift 2 ;;
+            --) shift; break ;;
+            -*) echo "Error: unknown option '$1' (usage: vb_tool slow [-b <begin>] [-e <end>] [-n <top_n>])" >&2; return 2 ;;
+            *)  echo "Error: unexpected argument '$1' (usage: vb_tool slow [-b <begin>] [-e <end>] [-n <top_n>])" >&2; return 2 ;;
+        esac
+    done
+    [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
+    [ -n "$_vb_b$_vb_e$_vb_n" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_slow.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
     {
-        [ -t 0 ] && printf '\\prompt %s\n' "'Enter begin date: ' begin_date" "'Enter end date: ' end_date" "'Enter top_n: ' top_n"
+        [ -t 0 ] && [ "$_vb_cli" = "0" ] && printf '\\prompt %s\n' "'Enter begin date: ' begin_date" "'Enter end date: ' end_date" "'Enter top_n: ' top_n"
         cat <<'VBSLOWEOF'
-\echo 'Default begin date: trunc(now()-5/24/60,'MI')'
-\echo 'Default end date: trunc(now()+1/24/60,'MI')'
-\echo 'Default top_n: 10'
+\set QUIET on
+\pset format unaligned
+\pset tuples_only on
+\pset footer off
+select 'begin date : ' || coalesce(nullif(:'begin_date',''), to_char(trunc(now()-5/24/60,'MI'),'yyyy-mm-dd hh24:mi:ss') || '  (default)')
+union all select 'end date   : ' || coalesce(nullif(:'end_date',''), to_char(trunc(now()+1/24/60,'MI'),'yyyy-mm-dd hh24:mi:ss') || '  (default)')
+union all select 'top N      : ' || coalesce(nullif(:'top_n',''), '10  (default)');
+\pset format aligned
+\pset tuples_only off
+\set QUIET off
 \echo '===================='
 \echo '   top slow sql     '
 \echo '===================='
@@ -8110,7 +8253,12 @@ where rn<=(case when :'top_n'='' or :'top_n' is null then '10' else :'top_n' end
 order by 1,execs*db_ms desc;
 VBSLOWEOF
     } > "$_vb_sql"
-    [ -t 0 ] || _vb_pv="-v begin_date= -v end_date= -v top_n="
+    if [ "$_vb_cli" = "1" ]; then
+        # a value given on the command line wins; the others keep the SQL default
+        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e -v top_n=$_vb_n"
+    elif [ ! -t 0 ]; then
+        _vb_pv="-v begin_date= -v end_date= -v top_n="
+    fi
     psql $_vb_pv -d postgres -P footer=off -f "$_vb_sql"
     _vb_rc=$?
     rm -f "$_vb_sql"
@@ -50328,6 +50476,59 @@ vb_tool_completion_install() {
     echo "activate now: source ~/.bashrc (or new login shell); future shells need nothing."
     return 0
 }
+# ---- argument gate (2026-12-29 audit): commands whose runner takes a FIXED
+# number of positional arguments used to run silently when handed extra junk
+# (`vb_tool as -Z` -> "vastbase pid=-Z" + a full report, rc=0; `vb_tool sp -Z`
+# -> an empty GUC table read as "no such parameter"; `vb_tool osw 1 2 -Z`
+# -> a real capture). The runner cannot tell junk from data, so the gate is
+# applied HERE, before dispatch, from a per-command table of "how many
+# positional arguments does this command really consume". Anything beyond
+# that count is rejected with rc=2 and the command's own help.
+#   <name>:<n>   at most n positional args
+#   <name>:-     no limit (the command parses its own arguments strictly)
+# Not listed => no limit (behaviour unchanged); listing grows as audited.
+# `help` is accepted as a synonym of -h for every listed command: `vb_tool tps
+# help` used to RUN tps (30002 lines) and `vb_tool stack help` took 3 real
+# stack samples of the instance.
+_vb_arg_gate_max() {
+    case "$1" in
+        mem|net|repl|lockchain|lock_details|xloghc)                          echo 0 ;;
+        lsds)                                                                  echo 1 ;;   # [--raw]
+        sp|st|sqlstat)                                                       echo 1 ;;
+        slow|tps)                                                             echo -1 ;;  # parse their own -b/-e(/-n) strictly
+        se)                                                                   echo 2 ;;
+        as)                                                                   echo 1 ;;
+        osw)                                                                  echo 2 ;;
+        xlogcom|relxlog)                                                      echo 3 ;;
+        *)                                                                    echo -1 ;;
+    esac
+}
+_vb_arg_gate() {
+    local cmd="$1"
+    shift
+    local helpfn="${cmd}_help"
+    # the word help is help, never data -- checked BEFORE the arity table so it
+    # covers every command, listed or not: vb_tool stack help used to take 3
+    # real stack samples of the instance and leave a file in the cwd.
+    if [ "${1:-}" = "help" ] && [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+        if declare -F "$helpfn" >/dev/null 2>&1; then "$helpfn"; else show_list; fi
+        exit 0
+    fi
+    local max; max=$(_vb_arg_gate_max "$cmd")
+    [ "$max" -lt 0 ] && return 0
+    # se has two shapes with different arity: `se <event>` (1) and `se -l [kw]` (2)
+    if [ "$cmd" = "se" ] && [ "${1:-}" != "-l" ] && [ "${1:-}" != "--list" ]; then
+        max=1
+    fi
+    [ "$#" -le "$max" ] && return 0
+    local extra="${@:$((max+1))}"
+    echo "Error: unexpected argument(s) '$extra' for '$cmd' (takes at most $max positional argument(s); see vb_tool $cmd -h)" >&2
+    if declare -F "$helpfn" >/dev/null 2>&1; then
+        echo "" >&2; "$helpfn" >&2
+    fi
+    exit 2
+}
+_vb_arg_gate "$@"
 case "$1" in
     -V|-v|version)
         echo "$VB_TOOL_VERSION"; exit 0;;
@@ -50424,7 +50625,7 @@ case "$1" in
             slow_help
             exit 0
         fi
-        run_slow
+        run_slow "${@:2}"   # args were never passed: -b/-e/-n were silently dropped
 rc=$?
 if [ "$rc" -ne 0 ]; then
     # only print full help on arg/syntax errors (rc=2); data errors
@@ -50742,6 +50943,7 @@ fi
             exit 0
         fi
         run_vtop "${@:2}"
+        exit $?   # same as osw: an argument error used to exit 0
         ;;
     lockchain)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
@@ -50855,7 +51057,7 @@ fi
             tps_help
             exit 0
         fi
-        run_tps
+        run_tps "${@:2}"    # args were never passed: -b/-e were silently dropped
 rc=$?
 if [ "$rc" -ne 0 ]; then
     if [ "$rc" -ne 1 ]; then
@@ -51068,6 +51270,7 @@ fi
             exit 0
         fi
         run_lsds "$@"
+        exit $?
         ;;
     planbyline)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" || -z "$2" ]]; then
@@ -51085,6 +51288,10 @@ fi
             exit 0
         fi
         run_osw "${@:2}"
+        # propagate the runner's status: `vb_tool osw abc 1` printed "Error:
+        # interval must be a positive integer" and still exited 0, so a cron
+        # wrapper could not tell the capture never started (2026-12-29 audit)
+        exit $?
         ;;
     collect_log)
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
