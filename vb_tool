@@ -38197,6 +38197,20 @@ _awr_cron_ensure_gated() {
         # rc: 3 = no awr entries for this port (not enabled) -- crontab
         # untouched, callers stay silent (round-2 N1: claiming "ensured"
         # on a disabled port misled users into thinking capture was on)
+        #
+        # Already in the gated form (both entries of this port, whichever
+        # install they point to): nothing to migrate, and the entries are left
+        # alone. The rewrite below installs the path of THIS script; run from
+        # another copy of vb_tool (a test build, a package not yet deployed)
+        # it moved the always-on sampler to that copy, and deleting the copy
+        # stopped the capture (2026-12-30).
+        local _crl; _crl=$(crontab -l 2>/dev/null)
+        if printf '%s\n' "$_crl" | grep -E "# vb_tool_awr_p${cport}\$" \
+                | grep -qE "^\\* \\* \\* \\* \\* /bin/bash -lc 'PGPORT=$cport [^ ]+ awr _gated-create " \
+           && printf '%s\n' "$_crl" | grep -E "# vb_tool_awr_repl_p${cport}\$" \
+                | grep -qE "^\\* \\* \\* \\* \\* /bin/bash -lc 'PGPORT=$cport [^ ]+ awr _repl-sample "; then
+            exit 0
+        fi
         local self; self=$(readlink -f "$0" 2>/dev/null || echo "$0")
         local entry="* * * * * /bin/bash -lc 'PGPORT=$cport $self awr _gated-create >/dev/null 2>&1'  # vb_tool_awr_p$cport"
         local rentry="* * * * * /bin/bash -lc 'PGPORT=$cport $self awr _repl-sample >/dev/null 2>&1'  # vb_tool_awr_repl_p$cport"
