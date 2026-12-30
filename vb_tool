@@ -163,7 +163,9 @@ recover_table_help() {
     echo "    -d: database name (required)"
     echo "    -s: schema name (required)"
     echo "    -t: table name (required)"
-    echo "    -n: rows per page (optional, default: 300)"
+    echo "    -n <rows_per_page>: highest tuple number tried on each page (optional, default: 300;"
+    echo "                    a page that holds more tuples is recovered only partially -- the"
+    echo "                    recovered row count is reported next to the source count)"
     echo ""
 }
 
@@ -4759,6 +4761,8 @@ DECLARE
    v_o_table VARCHAR(100);
    v_sql TEXT;
    nrows INTEGER := $rows_per_page;
+   v_rec BIGINT;
+   v_src BIGINT;
 BEGIN
    v_s_bno := 0;
    v_o_table := v_table || '_recover_' || to_char(clock_timestamp(), 'HH24MISSUS');
@@ -4795,6 +4799,25 @@ BEGIN
       END LOOP;
    END LOOP;
    
+  -- how many rows the recovered table holds, next to the source count when that
+  -- can be read: the ctid scan tries at most nrows tuple numbers on every page, so
+  -- a page with more tuples than that is recovered only partially, and unreadable
+  -- rows are skipped -- neither was reported before (2026-12-30)
+  EXECUTE 'SELECT count(*) FROM ' || quote_ident(v_owner) || '.' || quote_ident(v_o_table) INTO v_rec;
+  BEGIN
+      EXECUTE 'SELECT count(*) FROM ' || quote_ident(v_owner) || '.' || quote_ident(v_table) INTO v_src;
+  EXCEPTION
+      WHEN OTHERS THEN
+          v_src := NULL;   -- the source is damaged: its size is unknown
+  END;
+  IF v_src IS NULL THEN
+      RAISE NOTICE 'Rows recovered: % (the source table cannot be counted)', v_rec;
+  ELSIF v_rec < v_src THEN
+      RAISE NOTICE 'Rows recovered: % of % in the source table (unreadable rows, or more than % tuples on a page: see -n)', v_rec, v_src, nrows;
+  ELSE
+      RAISE NOTICE 'Rows recovered: % of % in the source table', v_rec, v_src;
+  END IF;
+
   RAISE NOTICE 'Data recovery completed successfully: %', quote_ident(v_owner) || '.' || quote_ident(v_o_table);
    
 END \$\$;
