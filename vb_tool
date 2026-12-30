@@ -206,6 +206,16 @@ planbyline_help() {
     echo ""
 }
 
+list_help() {
+    echo "Usage: vb_tool list"
+    echo "Description: list all commands with one-line descriptions"
+}
+
+completion_help() {
+    echo "Usage: vb_tool completion [--install|-i]"
+    echo "Description: print the bash completion script; --install adds it to ~/.bashrc"
+}
+
 collect_log_help() {
     echo "Usage: vb_tool collect_log [-b <begin_time>] [-e <end_time>] [-n <max_xlog>] [-u <db_user>] [-g] [-z <backup_path>]"
     echo "Description: collect logs for cluster or single node"
@@ -1191,7 +1201,8 @@ xloghc_help() {
 
 planbyline() {
     if [ ! -f "$1" ]; then
-        planbyline_help
+        # no planbyline_help here: the dispatch prints it on failure (it used
+        # to be printed twice, here and in the dispatch, 2026-12-30 audit round 3)
         return 1
     fi
 
@@ -3943,6 +3954,12 @@ run_tidwatch() {
         esac
     done
     shift $((OPTIND-1))
+    # tidwatch takes options only (2026-12-30 audit, round 3): leftover bare
+    # words used to be silently dropped and the capture ran anyway.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool tidwatch -h)" >&2
+        return 2
+    fi
     [ -n "$tid" ] || { echo "Error: -t <TID> is required" >&2; tidwatch_help; return 2; }
     case "$tid" in ''|*[!0-9]*) echo "Error: TID must be numeric" >&2; return 2;; esac
     [ -d "/proc/$tid" ] || { echo "Error: /proc/$tid not found (thread exited? TID is not PID)" >&2; return 1; }
@@ -4689,6 +4706,13 @@ run_recover_table() {
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
     done
+    shift $((OPTIND-1))
+    # recover_table takes options only (2026-12-30 audit, round 3): leftover
+    # bare words used to be silently dropped and the recovery ran anyway.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool recover_table -h)" >&2
+        return 2
+    fi
 
     if [ -z "$db_name" ] || [ -z "$schema_name" ] || [ -z "$table_name" ]; then
         echo "Error: -d (database), -s (schema), and -t (table) parameters are required" >&2
@@ -4829,7 +4853,7 @@ run_redo() {
     local mode="primary"
     local standby_log=""
     
-    while getopts "f:m:s:" opt; do
+    while getopts ":f:m:s:" opt; do
       case $opt in
         f) log_file="$OPTARG" ;;
         m) mode="$OPTARG" ;;
@@ -4844,6 +4868,13 @@ run_redo() {
             ;;
       esac
     done
+    shift $((OPTIND-1))
+    # redo takes options only (2026-12-30 audit, round 3): leftover bare words
+    # used to be silently dropped and the parse ran to completion with rc=0.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool redo -h)" >&2
+        return 2
+    fi
 
     if [ -z "$log_file" ]; then
         echo "Error: -f (log file) parameter is required" >&2
@@ -6655,7 +6686,10 @@ run_wdr_tabstat() {
                 return 2
                 ;;
             *)
-                shift
+                # leftover bare words used to be silently swallowed here and the
+                # report ran anyway (2026-12-30 audit, round 3)
+                echo "Error: unexpected argument '$1' (see vb_tool wdr_tabstat -h)" >&2
+                return 2
                 ;;
         esac
     done
@@ -8123,7 +8157,7 @@ EOF
 }
 
 run_tabsize(){
-while getopts "a:d:s:t:n:" opt; do
+while getopts ":a:d:s:t:n:" opt; do
   case $opt in
     a) all="$OPTARG" ;;
     d) dbname="$OPTARG" ;;
@@ -9185,6 +9219,14 @@ run_kill_sessions() {
       esac
     done
     shift $((OPTIND-1))
+    # kill takes options only (2026-12-30 audit, round 3): the filters are flags
+    # that take no value, and leftover bare words used to be forwarded to psql
+    # as extra arguments -- "kill -a junk1 junk2" went straight to enumerating
+    # and terminating sessions, ignoring the junk.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (kill takes options only; see vb_tool kill -h)" >&2
+        return 2
+    fi
     PSQL_OPTS=("$@")
 
     if [ -n "$MODE_BLOCKER" ]; then
@@ -9255,7 +9297,8 @@ EOF
 
     if [ ${#CONDITIONS[@]} -eq 0 ]; then
       echo "Error: At least one filter condition required"
-      kill_help
+      # no kill_help here: the dispatch prints it once on rc=2 (it used to be
+      # printed twice, here and in the dispatch, 2026-12-30 audit, round 3)
       return 2   # usage error (rc=2 = print help), consistent with the other argument checks
     fi
 
@@ -9400,17 +9443,24 @@ run_asp() {
         case $opt in
             b) begin_time="$OPTARG" ;;
             e) end_time="$OPTARG" ;;
-            *) 
+            *)
                 echo "Error: Invalid option -$OPTARG"
-                asp_help
                 return 2
                 ;;
         esac
     done
-    
+    shift $((OPTIND-1))
+    # asp takes options only after the type word (2026-12-30 audit, round 3):
+    # leftover bare words used to be silently dropped and the query ran anyway.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool asp -h)" >&2
+        return 2
+    fi
+
     if [[ -z "$query_type" || -z "$begin_time" || -z "$end_time" ]]; then
         echo "Error: type, start time and end time are all required"
-        asp_help
+        # no asp_help here: the dispatch prints it once on rc=2 (it used to be
+        # printed twice, here and in the dispatch, 2026-12-30 audit, round 3)
         return 2
     fi
 
@@ -10603,7 +10653,7 @@ then
    if test -n "$CLUSTER_CONFIGURATION_FILE" && test -f "$CLUSTER_CONFIGURATION_FILE"
    then
       HOSTS=`awk '$1 !~ /^#/ { str = str " " $1 } END { print str }' $CLUSTER_CONFIGURATION_FILE` 
-   elif ! test -f "$CLUSTER_CONFIGURATION_FILE"
+   elif test -n "$CLUSTER_CONFIGURATION_FILE" && ! test -f "$CLUSTER_CONFIGURATION_FILE"
    then
      echo "Please specify a valid and existing cluster configuration file."
    fi
@@ -13566,6 +13616,13 @@ run_stack() {
             :) echo "Option -$OPTARG requires an argument" >&2; return 2 ;;
         esac
     done
+    shift $((OPTIND-1))
+    # stack takes options only (2026-12-30 audit, round 3): leftover bare words
+    # used to be silently dropped and the sampling ran anyway.
+    if [ $# -gt 0 ]; then
+        echo "Error: unexpected argument(s) '$*' (see vb_tool stack -h)" >&2
+        return 2
+    fi
     if ! _vb_uint_ok "$port" 1 65535; then
         echo "Error: -P must be a valid port number (1-65535)" >&2
         return 2
@@ -50836,6 +50893,8 @@ _vb_arg_gate_max() {
         # passed through and ignored ("lsds xyz" printed the normal table, rc=0).
         lsds)                                                                  echo 1 ;;
         sp|st|sqlstat)                                                       echo 1 ;;
+        list)                                                                  echo 0 ;;
+        completion)                                                            echo 1 ;;
         slow|tps)                                                             echo -1 ;;  # parse their own -b/-e(/-n) strictly
         se)                                                                   echo 2 ;;
         as)                                                                   echo 1 ;;
@@ -50943,8 +51002,14 @@ case "$1" in
     completion)
         if [ "$2" = "--install" ] || [ "$2" = "-i" ]; then
             vb_tool_completion_install
-        else
+        elif [ -z "${2:-}" ]; then
             vb_tool_completion
+        else
+            # anything other than --install/-i used to print the completion
+            # script with rc=0 (2026-12-30 audit, round 3)
+            echo "Error: unexpected argument '$2' (completion takes nothing or --install|-i)" >&2
+            completion_help
+            exit 2
         fi
         exit 0;;
     bash)
@@ -50954,6 +51019,13 @@ case "$1" in
         if [[ "$2" == "-h" || "$2" == "-help" || "$2" == "--help" ]]; then
             se_help
             exit 0
+        fi
+        # an unknown dash-option used to be taken as an event name and searched
+        # ("se --bogus" reported "no event matches" rc=1; 2026-12-30 audit round 3)
+        if [[ -n "${2:-}" && "$2" == -* && "$2" != "-l" && "$2" != "--list" ]]; then
+            echo "Error: unknown option '$2' (usage: vb_tool se <event> | vb_tool se -l [keyword])" >&2
+            se_help
+            exit 2
         fi
         run_se "$2" "${3:-}"
         rc=$?
