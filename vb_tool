@@ -632,11 +632,11 @@ slow_help() {
 sp_help() {
     echo "Options for sp:"
     echo "  Usage: vb_tool sp <guc>"
-    echo "  Description: display guc parameter"
+    echo "  Description: find GUC parameters whose name contains <guc> and show their values"
     echo "  -P <port>: database port (default: current \$PGPORT)"
-    echo "  <guc> is a substring match on the parameter name (sp wal lists every"
-    echo "  parameter whose name contains wal). A name that matches nothing"
-    echo "  prints a notice and exits 1."
+    echo "  <guc> is a case-insensitive substring match on the parameter name in"
+    echo "  pg_settings (sp wal lists every parameter whose name contains wal)."
+    echo "  A name that matches nothing prints a notice and exits 1."
     echo ""
 }
 
@@ -658,12 +658,11 @@ sqltext_help() {
 
 st_help() {
     echo "Options for st:"
-    echo "  Usage: vb_tool st <relname> | <schema.relname>"
-    echo "  Description: display dict table or view"
+    echo "  Usage: vb_tool st <name>"
+    echo "  Description: find tables/views whose name contains <name> (for when you do not remember the exact name)"
     echo "  -P <port>: database port (default: current \$PGPORT)"
-    echo "  Forms:"
-    echo "    <relname>         substring match on the table/view name (any schema)"
-    echo "    <schema.relname>  exact match on schema and name"
+    echo "  <name> is a case-insensitive substring match on the table/view name in every"
+    echo "  schema; the schema is shown in the output. Takes no schema prefix."
     echo "  A name that matches nothing prints a notice and exits 1."
     echo ""
 }
@@ -854,11 +853,19 @@ run_tps() {
         esac
     done
     [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
+    # a date must be real and the end may not precede the begin; a side that is
+    # not given is the command's default window edge (see the SQL below)
+    _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d')" date || return 2
     [ -n "$_vb_b$_vb_e" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_tps.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
+    if [ -t 0 ] && [ "$_vb_cli" = "0" ]; then    # interactive: ask here, not in psql, so the answers get checked
+        read -r -p "please input begin date: " _vb_b
+        read -r -p "please input end date: " _vb_e
+        _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d')" date || return 2
+        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e"
+    fi
     {
-        [ -t 0 ] && [ "$_vb_cli" = "0" ] && printf '\\prompt %s\n' "'please input begin date: ' begin_date" "'please input end date: ' end_date"
         cat <<'VBTPSQLEOF'
 \set QUIET on
 \pset format unaligned
@@ -1330,7 +1337,7 @@ run_flamegraph() {
         return 2
     fi
 
-    if ! [[ "$SLEEP" =~ ^[0-9]+$ ]] || [ "$SLEEP" -lt 1 ]; then
+    if ! _vb_uint_ok "$SLEEP" 1 9223372036854775807; then
         echo "Error: -s must be a positive integer" >&2
         return 2
     fi
@@ -3371,8 +3378,8 @@ osw_help() {
     echo "  Usage: vb_tool osw [interval] [duration]"
     echo "  Description: collect system performance data similar to OSWatcher"
     echo "  Options:"
-    echo "    interval: collection interval in seconds (default: 3)"
-    echo "    duration: total collection duration in seconds (default: 60)"
+    echo "    interval: collection interval in seconds, 1-86400 (default: 3)"
+    echo "    duration: total collection duration in seconds, 1-604800 / 7 days (default: 60)"
     echo "  Output: system performance data saved to osw_<hostname>_<ip>_<timestamp>.log"
     echo ""
 }
@@ -4315,6 +4322,20 @@ run_tidwatch() {
 run_osw() {
     local interval=${1:-3}
     local duration=${2:-60}
+    # Validate parameters before anything else: the write probe further down
+    # creates the output file, so a rejected call ("osw abc 1") used to leave an
+    # empty osw_<host>_<ip>_<ts>.log in the cwd. The range check is digit-wise
+    # (_vb_uint_ok): a number too long for the shell passed the "[ -gt ... ]"
+    # check and started a collection (2026-12-29 audit, round 2).
+    if ! _vb_uint_ok "$interval" 1 86400; then
+        echo "Error: interval must be an integer between 1 and 86400 seconds, got '$interval'" >&2
+        return 2
+    fi
+    if ! _vb_uint_ok "$duration" 1 604800; then
+        echo "Error: duration must be an integer between 1 and 604800 seconds (7 days), got '$duration'" >&2
+        return 2
+    fi
+    _vb_uint_norm interval; _vb_uint_norm duration    # no leading zeros from here on
     local timestamp=$(date +'%Y%m%d_%H%M%S')
     local hostname=$(hostname)
     local ip=$(hostname -I | awk '{print $1}')
@@ -4329,17 +4350,6 @@ run_osw() {
     local start_seconds=$(date -d "$start_time" +%s)
     local end_seconds=$((start_seconds + duration))
     local end_time=$(date -d @$end_seconds +'%Y-%m-%d %H:%M:%S')
-    
-    # Validate parameters
-    if ! [[ "$interval" =~ ^[0-9]+$ ]] || [ "$interval" -lt 1 ]; then
-        echo "Error: interval must be a positive integer" >&2
-        return 2
-    fi
-    
-    if ! [[ "$duration" =~ ^[0-9]+$ ]] || [ "$duration" -lt 1 ]; then
-        echo "Error: duration must be a positive integer" >&2
-        return 2
-    fi
     
     # Print start information
     echo "====================================================================="
@@ -4695,7 +4705,7 @@ run_recover_table() {
         echo "Error: -n expects a positive integer (>= 1), got '0' -- 0 would copy only one tuple per page" >&2
         return 2;;
         *)
-        if [ "$rows_per_page" -gt 20000 ]; then
+        if ! _vb_uint_ok "$rows_per_page" 1 20000; then
             echo "Error: -n expects 1..20000, got '$rows_per_page'" >&2
             return 2
         fi ;;
@@ -4734,6 +4744,7 @@ run_recover_table() {
         echo "Error: database '$db_name' is in recovery (standby): the recovery table cannot be created there. Run against the primary." >&2
         return 1
     fi
+            _vb_uint_norm rows_per_page
     echo "Starting table recovery: database=$db_name, schema=$schema_name, table=$table_name, rows_per_page=$rows_per_page"
     # the DO block below embeds the two names as single-quoted literals: a quote in the
     # name must be doubled or the whole statement is a syntax error.
@@ -5558,6 +5569,17 @@ run_memhist() {
                 ;;
         esac
     done
+    # A date that is not a real calendar date, or an end earlier than the
+    # begin, used to be accepted: the report came out empty with rc=0, which
+    # reads as "no data for that window" (2026-12-29 audit, round 2).
+    local _vb_x
+    for _vb_x in "${begin_time}" "${end_time}"; do
+        [[ -n "$_vb_x" ]] || continue
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+    done
+    if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
+        echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
+    fi
     
     if [ ${#args[@]} -gt 0 ]; then
         echo "Error: Unexpected arguments: ${args[*]}" >&2
@@ -6391,6 +6413,20 @@ EOF
 
 run_sqlstat() {
     local unique_query_id="$1"
+    # the id is a bigint: anything else only produces SQL errors downstream
+    # ("sqlstat abc" printed a report interleaved with psql ERROR lines, rc=0)
+    case "$unique_query_id" in
+        ''|*[!0-9]*)
+            echo "Error: unique_query_id must be a number, got '$unique_query_id'" >&2
+            return 2 ;;
+    esac
+    # digit-wise: a 19-digit value just above the bigint maximum made "[ ... -gt ... ]"
+    # answer "integer expression expected" = false and pass this check
+    if ! _vb_uint_ok "$unique_query_id" 0 9223372036854775807; then
+        echo "Error: unique_query_id is out of bigint range: '$unique_query_id'" >&2
+        return 2
+    fi
+    _vb_uint_norm unique_query_id
     psql -d postgres -P footer=off <<EOF
 \set unique_sql_id '$unique_query_id'
 \echo '======='
@@ -6600,6 +6636,17 @@ run_wdr_tabstat() {
                 ;;
         esac
     done
+    # A date that is not a real calendar date, or an end earlier than the
+    # begin, used to be accepted: the report came out empty with rc=0, which
+    # reads as "no data for that window" (2026-12-29 audit, round 2).
+    local _vb_x
+    for _vb_x in "${begin_time}" "${end_time}"; do
+        [[ -n "$_vb_x" ]] || continue
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+    done
+    if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
+        echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
+    fi
 
     if [ -z "$db_name" ]; then
         echo "Error: -d database_name is required" >&2
@@ -6814,8 +6861,8 @@ run_wdr_topsql() {
                     echo "Error: -n requires a value" >&2
                     return 2
                 fi
-                if [[ ! "$1" =~ ^[0-9]+$ ]]; then
-                    echo "Error: -n must be a number: $1" >&2
+                if ! _vb_uint_ok "$1" 1 9223372036854775807; then
+                    echo "Error: -n must be a positive integer: $1" >&2
                     return 2
                 fi
                 top_n="$1"
@@ -6843,6 +6890,17 @@ run_wdr_topsql() {
                 return 2 ;;
         esac
     done
+    # A date that is not a real calendar date, or an end earlier than the
+    # begin, used to be accepted: the report came out empty with rc=0, which
+    # reads as "no data for that window" (2026-12-29 audit, round 2).
+    local _vb_x
+    for _vb_x in "${begin_time}" "${end_time}"; do
+        [[ -n "$_vb_x" ]] || continue
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+    done
+    if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
+        echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
+    fi
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
@@ -7097,6 +7155,17 @@ run_wdr_summary() {
                 ;;
         esac
     done
+    # A date that is not a real calendar date, or an end earlier than the
+    # begin, used to be accepted: the report came out empty with rc=0, which
+    # reads as "no data for that window" (2026-12-29 audit, round 2).
+    local _vb_x
+    for _vb_x in "${begin_time}" "${end_time}"; do
+        [[ -n "$_vb_x" ]] || continue
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+    done
+    if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
+        echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
+    fi
     
     if [ ${#args[@]} -gt 0 ]; then
         echo "Error: Unexpected arguments: ${args[*]}" >&2
@@ -7358,6 +7427,17 @@ run_wdr_event() {
                 return 2 ;;
         esac
     done
+    # A date that is not a real calendar date, or an end earlier than the
+    # begin, used to be accepted: the report came out empty with rc=0, which
+    # reads as "no data for that window" (2026-12-29 audit, round 2).
+    local _vb_x
+    for _vb_x in "${begin_time}" "${end_time}"; do
+        [[ -n "$_vb_x" ]] || continue
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+    done
+    if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
+        echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
+    fi
     
     if [ $found_b -ne $found_e ]; then
         echo "Error: Both -b and -e parameters are required when specifying time" >&2
@@ -7975,12 +8055,12 @@ run_sp() {
 \echo '=========================='
 \echo 'show parameter from sp'
 \echo '=========================='
-SELECT name,decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) setting,context,short_desc FROM pg_settings WHERE name LIKE concat('%', :'name', '%');
+SELECT name,decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) setting,context,short_desc FROM pg_settings WHERE lower(name) LIKE concat('%', lower(:'name'), '%');
 EOF
     # an empty table with rc=0 cannot be told apart from "no data"; say that
     # nothing matched (2026-12-29 audit)
-    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_settings where name like '%' || '$param' || '%'" 2>/dev/null)" = "0" ]; then
-        echo "(no parameter name matches '$param')" >&2
+    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_settings where lower(name) like '%' || lower('$param') || '%'" 2>/dev/null)" = "0" ]; then
+        echo "(no parameter name contains '$param')" >&2
         return 1
     fi
 }
@@ -7995,28 +8075,15 @@ run_st() {
     # same contract as run_sp: a leading '-' is a mistyped option, not a
     # relation name (vb_tool st -Z printed an empty table, rc=0)
     case "$param" in
-        -*) echo "Error: unknown option '$param' (usage: vb_tool st <relname> | <schema.relname>)" >&2; return 2 ;;
+        -*) echo "Error: unknown option '$param' (usage: vb_tool st <name>)" >&2; return 2 ;;
         *[\'\"]*) echo "Error: relation name must not contain quotes, got '$param'" >&2; return 2 ;;
     esac
-    # Two accepted forms (2026-12-29 audit). A bare name keeps the original
-    # behaviour, a substring match on relname. A qualified "schema.name" is an
-    # exact match on both parts: it used to be fed to the same substring match,
-    # so "st public.pg_class" looked for a relname containing "public.pg_class"
-    # and always came back empty with rc=0.
-    local _st_where=""
-    case "$param" in
-        *.*)
-            local _st_schema="${param%%.*}" _st_name="${param#*.}"
-            if [ -n "$_st_schema" ] && [ -n "$_st_name" ] && [ "${_st_name#*.}" = "$_st_name" ]; then
-                _st_where="n.nspname = '$_st_schema' and c.relname = '$_st_name'"
-            else
-                echo "Error: expected <relname> or <schema.relname>, got '$param'" >&2
-                return 2
-            fi ;;
-        *)
-            _st_where="c.relname LIKE concat('%', '$param', '%')" ;;
-    esac
-    _st_where="$_st_where and c.relkind in ('r','v')"
+    # Purpose of this command: find a table/view when you do not remember its
+    # exact name. So the argument is ONE name, matched as a case-insensitive
+    # substring against relname in every schema, and the schema is printed so
+    # the full name can be read off. There is no "schema." form: a dot in the
+    # argument is simply part of the name being searched for.
+    local _st_where="lower(c.relname) LIKE concat('%', lower('$param'), '%') and c.relkind in ('r','v')"
 
     psql -d postgres -P footer=off <<EOF
 \echo '=========================='
@@ -8027,7 +8094,7 @@ EOF
     # say so when nothing matched (an empty table with rc=0 cannot be told
     # apart from "no data")
     if [ "$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where $_st_where" 2>/dev/null)" = "0" ]; then
-        echo "(no table or view matches '$param')" >&2
+        echo "(no table or view name contains '$param')" >&2
         return 1
     fi
 }
@@ -8060,9 +8127,11 @@ if [ -z "$number" ]; then
    echo "-n number, e.g:-n 5" >&2
    return 2
 fi
-case "$number" in ''|*[!0-9]*)
+case "$number" in ''|0|*[!0-9]*)
    echo "Error: -n expects a positive integer, got '$number'" >&2
    return 2;; esac
+_vb_uint_ok "$number" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$number'" >&2; return 2; }
+_vb_uint_norm number
 
 # 检查是否传入参数
 if [ -n "$dbname" ]; then
@@ -8246,7 +8315,9 @@ run_slow() {
             -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
             -e) [ $# -ge 2 ] || { echo "Error: -e requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
             -n) [ $# -ge 2 ] || { echo "Error: -n requires a value (top N)" >&2; return 2; }
-                case "$2" in ''|*[!0-9]*) echo "Error: -n expects a positive integer, got '$2'" >&2; return 2 ;; esac
+                case "$2" in ''|0|*[!0-9]*) echo "Error: -n expects a positive integer, got '$2'" >&2; return 2 ;; esac
+                _vb_uint_ok "$2" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$2'" >&2; return 2; }
+                _vb_uint_norm _vb_n
                 _vb_n="$2"; shift 2 ;;
             --) shift; break ;;
             -*) echo "Error: unknown option '$1' (usage: vb_tool slow [-b <begin>] [-e <end>] [-n <top_n>])" >&2; return 2 ;;
@@ -8254,11 +8325,26 @@ run_slow() {
         esac
     done
     [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
+    # a date must be real and the end may not precede the begin; a side that is
+    # not given is the command's default window edge (see the SQL below:
+    # five minutes ago, one minute ahead; the command takes the bare date,
+    # so the default edge is cut back to the day)
+    _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d')" "$(date -d '+1 minute' +'%Y-%m-%d')" date || return 2
     [ -n "$_vb_b$_vb_e$_vb_n" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_slow.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
+    if [ -t 0 ] && [ "$_vb_cli" = "0" ]; then    # interactive: ask here, not in psql, so the answers get checked
+        read -r -p "Enter begin date: " _vb_b
+        read -r -p "Enter end date: " _vb_e
+        read -r -p "Enter top_n: " _vb_n
+        _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d')" "$(date -d '+1 minute' +'%Y-%m-%d')" date || return 2
+        if [ -n "$_vb_n" ]; then
+            _vb_uint_ok "$_vb_n" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$_vb_n'" >&2; return 2; }
+            _vb_uint_norm _vb_n
+        fi
+        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e -v top_n=$_vb_n"
+    fi
     {
-        [ -t 0 ] && [ "$_vb_cli" = "0" ] && printf '\\prompt %s\n' "'Enter begin date: ' begin_date" "'Enter end date: ' end_date" "'Enter top_n: ' top_n"
         cat <<'VBSLOWEOF'
 \set QUIET on
 \pset format unaligned
@@ -11828,11 +11914,12 @@ run_collect_log(){
         return 2
     fi
 	
-	if [[ ! "$max_xlog" =~ ^[0-9]+$ ]] || [ "$max_xlog" -lt 0 ] || [ "$max_xlog" -gt 1024 ]; then
+	if ! _vb_uint_ok "$max_xlog" 0 1024; then
         echo "Error: -n (max xlog count) must be an integer between 0 and 1024"
 		collect_log_help
         return 2
     fi
+    _vb_uint_norm max_xlog
 	
     if [[ ! -d "$backup_path" ]] && [[ "$path_is_default" = false ]]; then
         echo "Error: Path '$backup_path' does not exist or is not a directory."
@@ -13452,22 +13539,23 @@ run_stack() {
             n) samples="$OPTARG" ;;
             d) delay="$OPTARG" ;;
             o) outfile="$OPTARG" ;;
-           \?) echo "Invalid option: -$OPTARG" >&2; return 1 ;;
-            :) echo "Option -$OPTARG requires an argument" >&2; return 1 ;;
+           \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
+            :) echo "Option -$OPTARG requires an argument" >&2; return 2 ;;
         esac
     done
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    if ! _vb_uint_ok "$port" 1 65535; then
         echo "Error: -P must be a valid port number (1-65535)" >&2
         return 2
     fi
-    if ! [[ "$samples" =~ ^[0-9]+$ ]] || [ "$samples" -lt 1 ] || [ "$samples" -gt 50 ]; then
+    if ! _vb_uint_ok "$samples" 1 50; then
         echo "Error: -n (sample count) must be an integer between 1 and 50" >&2
         return 2
     fi
-    if ! [[ "$delay" =~ ^[0-9]+$ ]] || [ "$delay" -lt 1 ] || [ "$delay" -gt 3600 ]; then
+    if ! _vb_uint_ok "$delay" 1 3600; then
         echo "Error: -d (interval seconds) must be an integer between 1 and 3600" >&2
         return 2
     fi
+    _vb_uint_norm port; _vb_uint_norm samples; _vb_uint_norm delay
     command -v vb_ctl >/dev/null 2>&1 || { echo "Error: vb_ctl not found in PATH" >&2; return 1; }
 
     # port -> postmaster pid -> datadir
@@ -35758,6 +35846,10 @@ Usage: vb_tool sqlpatch create|abort|enable|disable|drop -d <db_name> -s <unique
   Patch name is derived: create -> patch_<unique_sql_id>;
   abort -> patch_abort_<unique_sql_id> (description is fixed to
   "abort sql patch by vb_tool"; -h is not used for abort).
+
+  Exit status: 0 = the statement succeeded; 1 = the database rejected it or
+  could not be reached (enable/disable/drop on a patch that does not exist, an
+  unknown -d database, ...); 2 = usage error.
 SPH
 }
 
@@ -35792,6 +35884,9 @@ run_sqlpatch() {
     [ -n "$db" ]  || { echo "Error: -d <db_name> is required (gs_sql_patch is per-database)" >&2; return 2; }
     [ -n "$uid" ] || { echo "Error: -s <unique_sql_id> is required" >&2; return 2; }
     case "$uid" in ''|*[!0-9]*) echo "Error: -s expects a numeric unique_sql_id" >&2; return 2;; esac
+    # bigint on the engine side: a longer number only produces "bigint out of range" there
+    _vb_uint_ok "$uid" 0 9223372036854775807 || { echo "Error: -s expects a numeric unique_sql_id (a bigint), got '$uid'" >&2; return 2; }
+    _vb_uint_norm uid
     if [ "$act" = create ] && [ -z "$hint" ]; then
         echo "Error: create needs -h '<hint_string>'" >&2; return 2
     fi
@@ -35871,35 +35966,48 @@ run_sqlpatch() {
     fi
     if [ "$act" = create ]; then
         [ -n "${NETDIAG_SP_DEBUG:-}" ] && printf 'DBG hint=[%s]\n' "$hint" >&2
-        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF'
+        # psql's own status is NOT passed on (all three psql calls below): it is 2
+        # when the connection fails, and 2 is this tool's "usage error" code --
+        # the dispatch prints the help for it ("sqlpatch enable -d no_such_db"
+        # answered with the usage text). Any failure is one data error: rc 1.
+        # Only the dbe_sql_util call decides the status: the SELECTs on
+        # gs_sql_patch that show the state run with ON_ERROR_STOP off, so a
+        # failing display query neither blocks the action nor changes rc
+        # (independent review, 2026-12-30).
+        psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF' || return 1
 \echo '=========================='
 \echo 'create_hint_sql_patch'
 \echo '=========================='
 SELECT dbe_sql_util.create_hint_sql_patch(:'n', :'i'::bigint, :'h', NULL, true) AS created;
+\set ON_ERROR_STOP off
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(hint_string, '-') AS hint_string
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
     elif [ "$act" = abort ]; then
-        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" <<'SQLEOF'
+        psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" <<'SQLEOF' || return 1
 \echo '=========================='
 \echo 'create_abort_sql_patch'
 \echo '=========================='
 SELECT dbe_sql_util.create_abort_sql_patch(:'n', :'i'::bigint, 'abort sql patch by vb_tool', true) AS created;
+\set ON_ERROR_STOP off
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(description, '-') AS description
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
     else
         local fn="${act}_sql_patch"
-        psql -d "$db" -P footer=off -v n="$name" -v i="$uid" <<SQLEOF
+        psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" <<SQLEOF || return 1
 \echo '=========================='
 \echo $act: state before
 \echo '=========================='
+\set ON_ERROR_STOP off
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(hint_string, '-') AS hint_string
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
+\set ON_ERROR_STOP on
 SELECT dbe_sql_util.$fn(:'n') AS ${act}_result;
+\set ON_ERROR_STOP off
 SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(hint_string, '-') AS hint_string
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
@@ -36018,7 +36126,7 @@ run_vtop() {
     # -O = OS part (main-screen OS rows + OS sub-screens). The frame TICK follows
     # the OS cadence, never slower than the DB one.
     case "$osint" in ''|*[!0-9]*) echo "Error: -O expects seconds (1-60)" >&2; return 2;; esac
-    if [ "$osint" -lt 1 ] || [ "$osint" -gt 60 ]; then echo "Error: -O must be 1-60" >&2; return 2; fi
+    if ! _vb_uint_ok "$osint" 1 60; then echo "Error: -O must be 1-60" >&2; return 2; fi
     osint=$((10#$osint))
     # ★flag scheme (user 2026-11-16): UPPER = main screen, lower = sub-screen.
     # -I db main (was -i) / -i db subs (default 5) / -O os main (frame tick) /
@@ -37625,6 +37733,50 @@ printf '           %-14s %-22s %-8.8s %-9s %.62s\n' "-" "-" "-" "-" "-"
     return 0
 }
 
+# ---- numeric argument checks (2026-12-29 audit, round 2) ---------------------
+# A number that came from the command line is never handed to the shell's own
+# "[ n -gt m ]". On bash 4.2 " [ 99999999999999999999 -gt 86400 ] " prints
+# "integer expression expected" and evaluates to FALSE, so a number too long
+# for the shell passed every "-gt <max>" range check: "osw 1 <20 digits>"
+# started a collection, "awr config retention <20 digits>" stored the value.
+# These compare the digits.
+#   _vb_uint_ok <value> <min> <max>   true when value is a decimal integer and
+#                                     min <= value <= max
+# Defined here, above the global -P block: that block is the first top-level
+# code that uses it.
+_vb_uint_ok() {
+    local v="$1"
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    _vb_uint_le "$2" "$v" && _vb_uint_le "$v" "$3"
+}
+# _vb_uint_le <a> <b>   true when a <= b (non-negative integers written in
+# digits; leading zeros allowed). Shorter is smaller; equal length is decided
+# by the first differing digit.
+_vb_uint_le() {
+    local a="${1##"${1%%[!0]*}"}" b="${2##"${2%%[!0]*}"}" i=0
+    [ -n "$a" ] || a=0
+    [ -n "$b" ] || b=0
+    [ "${#a}" -lt "${#b}" ] && return 0
+    [ "${#a}" -gt "${#b}" ] && return 1
+    while [ "$i" -lt "${#a}" ]; do
+        if [ "${a:$i:1}" != "${b:$i:1}" ]; then
+            (( ${a:$i:1} > ${b:$i:1} )) && return 1
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 0
+}
+# _vb_uint_norm <name of a variable> -- rewrite a validated unsigned integer
+# without leading zeros. The helpers above compare the digits, but the shell's
+# own arithmetic that follows reads "00060" as octal 48 ("osw 00060 3" planned
+# 48 seconds; "osw 00009 60" died with "value too great for base").
+_vb_uint_norm() {
+    # only a validated integer is rewritten: anything else is left untouched
+    _vb_uint_ok "${!1}" 0 9223372036854775807 || return 0
+    printf -v "$1" '%d' "$((10#${!1}))"
+}
+
 # ---- global -P <port>: multi-instance support (all database commands) ------
 # Resolved ONCE here (before dispatch) and exported as PGPORT for this process
 # only: every child psql/psql connection inherits it; nothing persists after
@@ -37636,14 +37788,14 @@ _vb_port_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -P)
-            if [ $# -lt 2 ] || ! printf '%s' "${2:-}" | grep -qE '^[0-9]+$' || [ "${2:-}" -lt 1 ] || [ "${2:-}" -gt 65535 ]; then
+            if [ $# -lt 2 ] || ! _vb_uint_ok "${2:-}" 1 65535; then
                 echo "Error: -P expects a port number (1-65535), e.g. -P 5433" >&2
                 exit 2
             fi
             export PGPORT="$2"; shift 2;;
         -P[0-9]*)
             _vb_p="${1#-P}"
-            if ! printf '%s' "$_vb_p" | grep -qE '^[0-9]+$' || [ "$_vb_p" -lt 1 ] || [ "$_vb_p" -gt 65535 ]; then
+            if ! _vb_uint_ok "$_vb_p" 1 65535; then
                 echo "Error: -P expects a port number (1-65535), e.g. -P 5433" >&2
                 exit 2
             fi
@@ -49757,10 +49909,12 @@ _awr_enable() {
     # F3-A (independent review 2026-10-31): validate -d/-i BEFORE any -D
     # migration -- a typo like "-i 99999" must fail with NOTHING moved
     case "$dflag" in ''|*[!0-9]*) [ -n "$dflag" ] && { echo "Error: -d expects a non-negative integer number of days" >&2; return 2; };; esac
-    [ -n "$dflag" ] && [ "$dflag" -gt 3650 ] && { echo "Error: retention too large (max 3650 days); use 0 for keep-forever" >&2; return 2; }
+    [ -n "$dflag" ] && ! _vb_uint_ok "$dflag" 0 3650 && { echo "Error: retention too large (max 3650 days); use 0 for keep-forever" >&2; return 2; }
+    [ -n "$dflag" ] && _vb_uint_norm dflag
     if [ -n "$iflag" ]; then
         case "$iflag" in ''|*[!0-9]*) echo "Error: -i expects a positive integer number of minutes (10-1440)" >&2; return 2;; esac
-        { [ "$iflag" -lt 10 ] || [ "$iflag" -gt 1440 ]; } && { echo "Error: interval must be 10-1440 minutes" >&2; return 2; }
+        ! _vb_uint_ok "$iflag" 10 1440 && { echo "Error: interval must be 10-1440 minutes" >&2; return 2; }
+        [ -n "$iflag" ] && _vb_uint_norm iflag
     fi
     # application order (user 2026-10-31): datadir FIRST -- a failed
     # migration must abort before anything else changes; then retention and
@@ -50268,7 +50422,8 @@ _awr_config() {
             ;;
         retention)
             case "$val" in ''|*[!0-9]*) echo "Error: retention expects a non-negative integer number of days (0 = never purge)" >&2; return 2;; esac
-            [ "$val" -gt 3650 ] && { echo "Error: retention too large (max 3650 days); use 0 for keep-forever" >&2; return 2; }
+            ! _vb_uint_ok "$val" 0 3650 && { echo "Error: retention too large (max 3650 days); use 0 for keep-forever" >&2; return 2; }
+            _vb_uint_norm val
             local old; old=$(_awr_retention_read)
             mkdir -p "$root" 2>/dev/null || { echo "Error: cannot create $root" >&2; return 1; }
             echo "$val" > "$root/retention" || { echo "Error: cannot write $root/retention" >&2; return 1; }
@@ -50282,10 +50437,11 @@ _awr_config() {
             ;;
         interval)
             case "$val" in ''|*[!0-9]*) echo "Error: interval expects a positive integer number of minutes (10-1440)" >&2; return 2;; esac
-            if [ "$val" -lt 10 ] || [ "$val" -gt 1440 ]; then
+            if ! _vb_uint_ok "$val" 10 1440; then
                 echo "Error: interval must be 10-1440 minutes (the snapshot entry wakes every minute and gates on this value, so any cadence is exact)" >&2
                 return 2
             fi
+            _vb_uint_norm val
             local oldi; oldi=$(_awr_interval_read)
             mkdir -p "$root" 2>/dev/null || { echo "Error: cannot create $root" >&2; return 1; }
             echo "$val" > "$root/interval" || { echo "Error: cannot write $root/interval" >&2; return 1; }
@@ -50578,6 +50734,64 @@ vb_tool_completion_install() {
 # `help` is accepted as a synonym of -h for every listed command: `vb_tool tps
 # help` used to RUN tps (30002 lines) and `vb_tool stack help` took 3 real
 # stack samples of the instance.
+# ---- argument validators (2026-12-29 audit, round 2) -------------------------
+# A date that is not a real calendar date used to pass straight through: the
+# shell's `date` printed "invalid date" and the command went on and produced a
+# report for a window that does not exist. These reject it with rc=2.
+#   _vb_valid_date 'YYYY-MM-DD'
+#   _vb_valid_ts   'YYYY-MM-DD [HH:MM[:SS]]'
+# The round-trip comparison also catches things date would happily normalise
+# (2026-02-30 -> 2026-03-02), which are not the date the user typed.
+_vb_valid_date() {
+    case "$1" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$(date -d "$1" +%Y-%m-%d 2>/dev/null)" = "$1" ]
+}
+_vb_valid_ts() {
+    local v="$1" d t
+    v="${v%%.*}"                               # drop fractional seconds
+    v="${v% }"; v="${v# }"
+    d="${v%% *}"; t="${v#* }"
+    [ "$t" = "$v" ] && t=""
+    case "$d" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *) return 1 ;;                         # letters, ';' etc. are never a date
+    esac
+    # the time parsers of the wdr commands take HH, HH:MM or HH:MM:SS and nothing
+    # else; "2026-12-30 1230" used to pass here and fail later with rc=1
+    case "$t" in
+        ""|[0-9][0-9]|[0-9][0-9]:[0-9][0-9]|[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$(date -d "$d" +%Y-%m-%d 2>/dev/null)" = "$d" ] || return 1
+    [ -z "$t" ] || date -d "$d $t" +%s 2>/dev/null >/dev/null
+}
+
+# _vb_check_window <begin> <end> <default begin> <default end>
+#   Both values are empty or a valid 'YYYY-MM-DD [HH[:MM[:SS]]]'. A side that is
+#   not given takes the command's default, and the end may not precede the begin:
+#   "slow -e <a date in the past>" used to print an empty report with rc=0 because
+#   the begin defaulted to five minutes ago (independent review, 2026-12-30).
+#   A fifth argument "date" accepts the bare date only (slow and tps pass the
+#   values to psql as unquoted words, so a time of day would split there).
+_vb_check_window() {
+    local b="$1" e="$2" x mb="" me="" vd=_vb_valid_ts form="YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS'"
+    [ "${5:-}" = date ] && { vd=_vb_valid_date; form="YYYY-MM-DD"; }
+    for x in "$b" "$e"; do
+        [ -z "$x" ] && continue
+        "$vd" "$x" || { echo "Error: invalid date '$x' (expected $form)" >&2; return 2; }
+    done
+    [ -n "$b" ] || { b="$3"; mb=" (default)"; }
+    [ -n "$e" ] || { e="$4"; me=" (default)"; }
+    if [ "$(date -d "$b" +%s)" -gt "$(date -d "$e" +%s)" ]; then
+        echo "Error: end date '$e'$me is earlier than begin date '$b'$mb" >&2
+        return 2
+    fi
+    return 0
+}
+
 _vb_arg_gate_max() {
     case "$1" in
         mem|net|repl|lockchain|lock_details|xloghc)                          echo 0 ;;
@@ -50608,12 +50822,23 @@ _vb_arg_gate() {
     # counted the option itself as an unexpected argument, printed an error
     # line in front of the help and exited 2 (regression introduced with the
     # gate; original behaviour rc=0). Help exits 0 with no error line.
-    if [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] && declare -F "$helpfn" >/dev/null 2>&1; then
+    if [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+        # The three classic option spellings are help for every command -- but
+        # only when nothing follows them: "mem -h extra" used to print the help
+        # and exit 0 with the extra word never looked at. That holds for every
+        # command, with or without a <cmd>_help function (list -h extra,
+        # lsds -h extra); the help is printed when there is one.
         case "${1:-}" in
-            # the three classic option spellings are help for every command
             -h|-help|--help)
-                "$helpfn"
-                exit 0 ;;
+                if [ $# -gt 1 ]; then
+                    echo "Error: unexpected argument(s) '${*:2}' after '$1' (vb_tool $cmd -h takes nothing else)" >&2
+                    declare -F "$helpfn" >/dev/null 2>&1 && "$helpfn"
+                    exit 2
+                fi
+                if declare -F "$helpfn" >/dev/null 2>&1; then
+                    "$helpfn"
+                    exit 0
+                fi ;;
         esac
     fi
     local max; max=$(_vb_arg_gate_max "$cmd")
@@ -50633,6 +50858,11 @@ _vb_arg_gate() {
         analyze_log|analyze_log_v2|iodiag|netdiag) ;;
         *)
             if [ "${1:-}" = "help" ] && [[ "$cmd" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] && declare -F "$helpfn" >/dev/null 2>&1; then
+                if [ $# -gt 1 ]; then    # "mem help extra": help, and the extra words are still an error
+                    echo "Error: unexpected argument(s) '${*:2}' after 'help' (vb_tool $cmd help takes nothing else)" >&2
+                    "$helpfn"
+                    exit 2
+                fi
                 "$helpfn"
                 exit 0
             fi ;;
