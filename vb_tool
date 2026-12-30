@@ -4774,7 +4774,10 @@ run_recover_table() {
     echo "Starting table recovery: database=$db_name, schema=$schema_name, table=$table_name, rows_per_page=$rows_per_page"
     # the DO block below embeds the two names as single-quoted literals: a quote in the
     # name must be doubled or the whole statement is a syntax error.
-    psql -d "$db_name" <<EOF
+    # ON_ERROR_STOP (round-4 follow-up from the independent review): without it
+    # a failed DO block printed the psql error and still exited 0 -- recover_table
+    # would report success having written nothing (same class as the kill fix).
+    psql -v ON_ERROR_STOP=1 -d "$db_name" <<EOF || return 1
 DO \$\$
 DECLARE
    v_s_bno INTEGER;
