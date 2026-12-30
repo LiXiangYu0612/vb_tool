@@ -350,7 +350,7 @@ dead_tups_help() {
 
 kill_help() {
     echo "Options for kill:"
-    echo "  Usage: vb_tool kill [OPTIONS] [SQL_OPTIONS]"
+    echo "  Usage: vb_tool kill [OPTIONS]"
     echo "  Description: terminate sessions by conditions (-p/-q match exactly; batch filters -a/-i/-s/-d/-u/-t skip sessions in postgres/vastbase/panweidb databases)"
     echo "  -P <port>: database port (default: current \$PGPORT)"
     echo "  Options:"
@@ -9204,8 +9204,14 @@ run_kill_sessions() {
              # known abbreviation: exact match only ("i" is pure idle, NOT idle-in-transaction)
              CONDITIONS+=("state = ''$(_sq "$SF")'' and datname not in (''postgres'',''vastbase'',''panweidb'')")
            fi ;;
-        p) CONDITIONS+=("pid = ''$(_sq "$OPTARG")''") ;;
-        q) CONDITIONS+=("unique_sql_id = ''$(_sq "$OPTARG")''") ;;
+        p) case "$OPTARG" in
+             ''|*[!0-9]*) echo "Error: -p expects a numeric pid, got '$OPTARG'" >&2; return 2 ;;
+           esac
+           CONDITIONS+=("pid = ''$OPTARG''") ;;
+        q) case "$OPTARG" in
+             ''|*[!0-9]*) echo "Error: -q expects a numeric unique_sql_id, got '$OPTARG'" >&2; return 2 ;;
+           esac
+           CONDITIONS+=("unique_sql_id = ''$OPTARG''") ;;
         d) CONDITIONS+=("application_name = ''$(_sq "$OPTARG")'' and datname not in (''postgres'',''vastbase'',''panweidb'')") ;;
         a) CONDITIONS+=("datname not in (''postgres'',''vastbase'',''panweidb'')") ;;
         b) MODE_BLOCKER=1 ;;
@@ -9233,7 +9239,9 @@ run_kill_sessions() {
       # root blockers of current lock wait chains (same pairs/roots logic as
       # lockchain); live sessions are terminated, prepared roots are reported
       # only (pg_terminate_backend cannot clear a prepared transaction).
-      psql -d postgres "${PSQL_OPTS[@]}" <<'EOF'
+      # ON_ERROR_STOP: a failed statement must not masquerade as success
+      # (round-4 audit: "kill -p junk" printed the psql error and exited 0).
+      psql -v ON_ERROR_STOP=1 -d postgres "${PSQL_OPTS[@]}" <<'EOF' || return 1
 DO $$
 DECLARE
   r record; result boolean; n_roots int := 0; killed int := 0; n_2pc int := 0;
@@ -9312,7 +9320,9 @@ EOF
       fi
     done
 
-    psql -d postgres "${PSQL_OPTS[@]}" <<EOF
+    # ON_ERROR_STOP: same as the blocker branch -- a failed DO block must give
+    # rc=1 (data error), not rc=0 success (round-4 audit).
+    psql -v ON_ERROR_STOP=1 -d postgres "${PSQL_OPTS[@]}" <<EOF || return 1
 DO \$\$
 DECLARE
   r record;
@@ -9439,12 +9449,14 @@ run_asp() {
     local begin_time=""
     local end_time=""
     
-    while getopts "b:e:" opt; do
+    while getopts ":b:e:" opt; do
         case $opt in
             b) begin_time="$OPTARG" ;;
             e) end_time="$OPTARG" ;;
             *)
-                echo "Error: Invalid option -$OPTARG"
+                # leading ':' suppresses bash's own "illegal option" message
+                # (round-4 audit: same leak tabsize/redo had)
+                echo "Error: Invalid option -$OPTARG" >&2
                 return 2
                 ;;
         esac
@@ -11036,8 +11048,8 @@ run_dead_tups() {
     while getopts ":d:s:t:" opt; do
       case $opt in
         d) db_param="$OPTARG" ;;
-        s) CONDITIONS+=("and n.nspname = '$OPTARG'") ;;
-        t) CONDITIONS+=("and c.relname = '$OPTARG'") ;;
+        s) _dt_s=${OPTARG//\'/\'\'}; CONDITIONS+=("and n.nspname = '$_dt_s'") ;;
+        t) _dt_t=${OPTARG//\'/\'\'}; CONDITIONS+=("and c.relname = '$_dt_t'") ;;
         \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
       esac
