@@ -45781,6 +45781,12 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                 '<th class="n">physical reads/exec</th>',
                 '<th class="n">rows/exec</th>']
         hdr += ['<th class="n">%s_time/exec (ms)</th>' % c for c in ms_cols]
+        def _gd(x, f):
+            # negative counter delta = stats reset inside the window: '-' not
+            # the garbage number (2026-12-31, user hit negative P1 Exec in awrdiff)
+            return f(x) if x >= 0 else '-'
+        def _pe(num, den, f):
+            return f(num / den) if (den and den > 0 and num >= 0) else '-'
         parts.append('<table class="t"><tr>' + ''.join(hdr) + '</tr>')
         if not keys:
             parts.append('<tr><td colspan="%d" class="note">no data</td></tr>' % len(hdr))
@@ -45795,20 +45801,20 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             cells = ['<td>%d</td>' % i,
                      '<td><a href="#sql-%s">%s</a></td>' % (esc(k), esc(k)),
                      '<td>%s</td>' % esc(row.get("user_name") or ""),
-                     '<td class="n">%s</td>' % fmt_int(d.get("n_calls", 0.0))]
+                     '<td class="n">%s</td>' % _gd(d.get("n_calls", 0.0), fmt_int)]
             if dim_mode in ("total_pe", "total_only"):
-                cells.append('<td class="n">%s</td>' % dim_fmt(v))
-            cells.append('<td class="n">%.2f%%</td>' % pct(v, pct_base))
+                cells.append('<td class="n">%s</td>' % _gd(v, dim_fmt))
+            cells.append('<td class="n">%s</td>' % ('%.2f%%' % pct(v, pct_base) if v >= 0 else '-'))
             if dim_mode == "total_pe":
-                cells.append('<td class="n">%s</td>' % dim_fmt(v / calls))
+                cells.append('<td class="n">%s</td>' % _pe(v, calls, dim_fmt))
             if dim_header != "CPU Time (ms)":
-                cells.append('<td class="n">%s</td>' % ms_of(d.get("cpu_time", 0.0) / calls))
+                cells.append('<td class="n">%s</td>' % _pe(d.get("cpu_time", 0.0), calls, ms_of))
             if dim_header != "IO Time (ms)":
-                cells.append('<td class="n">%s</td>' % ms_of(d.get("data_io_time", 0.0) / calls))
-            cells += ['<td class="n">%s</td>' % fmt_int(log_r / calls),
-                      '<td class="n">%s</td>' % fmt_int(phys_r / calls),
-                      '<td class="n">%s</td>' % fmt_int(d.get("n_returned_rows", 0.0) / calls)]
-            cells += ['<td class="n">%s</td>' % ms_of(d.get(c + "_time", 0.0) / calls)
+                cells.append('<td class="n">%s</td>' % _pe(d.get("data_io_time", 0.0), calls, ms_of))
+            cells += ['<td class="n">%s</td>' % _pe(log_r, calls, fmt_int),
+                      '<td class="n">%s</td>' % _pe(phys_r, calls, fmt_int),
+                      '<td class="n">%s</td>' % _pe(d.get("n_returned_rows", 0.0), calls, fmt_int)]
+            cells += ['<td class="n">%s</td>' % _pe(d.get(c + "_time", 0.0), calls, ms_of)
                       for c in ms_cols]
             parts.append('<tr>' + ''.join(cells) + '</tr>')
         parts.append('</table>')
@@ -47040,15 +47046,22 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                 badge = "<span class='bad'>[NEW]</span>"
             elif d1 and not d2:
                 badge = "<span class='note'>[GONE]</span>"
-            _pdiff = "new" if (v1 == 0 and v2 > 0) else ("%+.1f%%" % pctdiff(v1, v2))
+            _pdiff = "new" if (v1 == 0 and v2 > 0) else ("-" if (v1 < 0 or v2 < 0) else ("%+.1f%%" % pctdiff(v1, v2)))
+            # a stats reset inside the window makes the per-SQL delta negative;
+            # rendering the number ("P1 Exec -400", user 2026-12-31) is worse than
+            # showing '-' -- same convention as the cgroup/wdr reset discipline
+            _rst = (e1 < 0 or e2 < 0 or v1 < 0 or v2 < 0)
             parts.append('<tr><td>%d</td><td><a href="#sql-%s">%s</a></td><td>%s</td>'
                          '<td class="n">%s</td><td class="n">%s</td>'
                          '<td class="n">%s</td><td class="n">%s</td>'
-                         '<td class="n">%.1f%%</td><td class="n">%.1f%%</td>'
+                         '<td class="n">%s</td><td class="n">%s</td>'
                          '<td class="n">%s</td><td>%s</td></tr>' % (
                              i, esc(k), esc(k), esc(row.get("user_name") or ""),
-                             fmt_int(e1), fmt_int(e2), dim_fmt(v1), dim_fmt(v2),
-                             pct(v1, _sum1), pct(v2, _sum2), _pdiff, badge))
+                             "-" if e1 < 0 else fmt_int(e1), "-" if e2 < 0 else fmt_int(e2),
+                             "-" if v1 < 0 else dim_fmt(v1), "-" if v2 < 0 else dim_fmt(v2),
+                             "-" if v1 < 0 else "%.1f%%" % pct(v1, _sum1),
+                             "-" if v2 < 0 else "%.1f%%" % pct(v2, _sum2),
+                             _pdiff, badge + ("<span class='bad'>stats reset</span>" if _rst else "")))
         parts.append('</table>')
 
     def sql_mem_block_diff(label, order_col, dim_header):
@@ -47078,17 +47091,24 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                 badge = "<span class='bad'>[NEW]</span>"
             elif d1 and not d2:
                 badge = "<span class='note'>[GONE]</span>"
-            _pdiff = "new" if (v1 == 0 and v2 > 0) else ("%+.1f%%" % pctdiff(v1, v2))
+            _pdiff = "new" if (v1 == 0 and v2 > 0) else ("-" if (v1 < 0 or v2 < 0) else ("%+.1f%%" % pctdiff(v1, v2)))
+            _rst = (e1 < 0 or e2 < 0 or v1 < 0 or v2 < 0)
             parts.append('<tr><td>%d</td><td><a href="#sql-%s">%s</a></td><td>%s</td>'
                          '<td class="n">%s</td><td class="n">%s</td>'
                          '<td class="n">%s</td><td class="n">%s</td>'
                          '<td class="n">%s</td><td class="n">%s</td>'
                          '<td class="n">%s</td><td>%s</td></tr>' % (
                              i, esc(k), esc(k), esc(row.get("user_name") or ""),
-                             fmt_int(e1), fmt_int(e2), fmt_int(v1), fmt_int(v2),
-                             fmt_int(v1 / (e1 or 1.0)), fmt_int(v2 / (e2 or 1.0)),
-                             _pdiff, badge))
+                             "-" if e1 < 0 else fmt_int(e1), "-" if e2 < 0 else fmt_int(e2),
+                             "-" if v1 < 0 else fmt_int(v1), "-" if v2 < 0 else fmt_int(v2),
+                             "-" if not (e1 > 0 and v1 >= 0) else fmt_int(v1 / e1),
+                             "-" if not (e2 > 0 and v2 >= 0) else fmt_int(v2 / e2),
+                             _pdiff, badge + ("<span class='bad'>stats reset</span>" if _rst else "")))
         parts.append('</table>')
+    if any(d.get(c, 0.0) < 0 for d in list(ST1.values()) + list(ST2.values())
+           for c in ("n_calls", "db_time", "cpu_time", "data_io_time", "physical_reads")):
+        note("some SQL counters fell between snapshots (stats reset in a window): "
+             "'-' marks the affected rows/columns")
     sql_block_diff("SQL ordered by DB Time", "db_time", "DB Time (ms)", ms_of_g)
     sql_block_diff("SQL ordered by CPU Time", "cpu_time", "CPU Time (ms)", ms_of_g)
     sql_block_diff("SQL ordered by IO Time", "data_io_time", "IO Time (ms)", ms_of_g)
