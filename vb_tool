@@ -630,7 +630,7 @@ slow_help() {
     echo "  Usage: vb_tool slow [-b <begin>] [-e <end>] [-n <top_n>]"
     echo "  Description: display top slow sql Information"
     echo "  -P <port>: database port (default: current \$PGPORT)"
-    echo "  Options (date format YYYY-MM-DD; a given value skips its prompt):"
+    echo "  Options (time format 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'; a given value skips its prompt):"
     echo "    -b: begin date"
     echo "    -e: end date"
     echo "    -n: top N (positive integer)"
@@ -825,7 +825,7 @@ tps_help() {
     echo "  Usage: vb_tool tps [-b <begin>] [-e <end>]"
     echo "  Description: Statistics for Total Transactions and TPS via interactive prompts"
     echo "  -P <port>: database port (default: current \$PGPORT)"
-    echo "  Options (date format YYYY-MM-DD; a given value skips its prompt):"
+    echo "  Options (time format 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'; a given value skips its prompt):"
     echo "    -b: begin date"
     echo "    -e: end date"
     echo ""
@@ -854,7 +854,7 @@ run_tps() {
     # -b/-e on the command line (2026-12-29 audit): like run_slow, they used to
     # be dropped silently and the default window (2000-01-01 .. tomorrow) was
     # reported instead -- about 30000 ten-minute buckets, nearly all zero.
-    local _vb_b="" _vb_e="" _vb_pv="" _vb_sql _vb_rc _vb_cli=0
+    local _vb_b="" _vb_e="" _vb_pv=() _vb_sql _vb_rc _vb_cli=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
@@ -865,17 +865,19 @@ run_tps() {
         esac
     done
     [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
-    # a date must be real and the end may not precede the begin; a side that is
-    # not given is the command's default window edge (see the SQL below)
-    _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d')" date || return 2
+    # a date/time must be real and the end may not precede the begin; a side
+    # that is not given is the command's default window edge (see the SQL
+    # below). Same history as run_slow: values reach psql as a quoted array
+    # now, so the full 'YYYY-MM-DD HH:MM:SS' form is accepted (2026-12-31).
+    _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d %H:%M:%S')" || return 2
     [ -n "$_vb_b$_vb_e" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_tps.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
     if [ -t 0 ] && [ "$_vb_cli" = "0" ]; then    # interactive: ask here, not in psql, so the answers get checked
         read -r -p "please input begin date: " _vb_b
         read -r -p "please input end date: " _vb_e
-        _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d')" date || return 2
-        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e"
+        _vb_check_window "$_vb_b" "$_vb_e" "2000-01-01" "$(date -d tomorrow +'%Y-%m-%d %H:%M:%S')" || return 2
+        _vb_pv=(-v "begin_date=$_vb_b" -v "end_date=$_vb_e")
     fi
     {
         cat <<'VBTPSQLEOF'
@@ -899,11 +901,11 @@ select time_range,total_trans,tps from
 VBTPSQLEOF
     } > "$_vb_sql"
     if [ "$_vb_cli" = "1" ]; then
-        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e"
+        _vb_pv=(-v "begin_date=$_vb_b" -v "end_date=$_vb_e")
     elif [ ! -t 0 ]; then
-        _vb_pv="-v begin_date= -v end_date="
+        _vb_pv=(-v "begin_date=" -v "end_date=")
     fi
-    psql $_vb_pv -d postgres -P footer=off -f "$_vb_sql"
+    psql "${_vb_pv[@]}" -d postgres -P footer=off -f "$_vb_sql"
     _vb_rc=$?
     rm -f "$_vb_sql"
     return $_vb_rc
@@ -8369,7 +8371,7 @@ run_slow() {
     # 2026-12-02 printed "Default begin date: trunc(now()-5/24/60)" and reported
     # the last five minutes with rc=0. Given on the command line they now feed
     # the same psql variables the prompts would, and no prompt is issued.
-    local _vb_b="" _vb_e="" _vb_n="" _vb_pv="" _vb_sql _vb_rc _vb_cli=0
+    local _vb_b="" _vb_e="" _vb_n="" _vb_pv=() _vb_sql _vb_rc _vb_cli=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
@@ -8385,11 +8387,15 @@ run_slow() {
         esac
     done
     [ $# -gt 0 ] && { echo "Error: unexpected argument '$1'" >&2; return 2; }
-    # a date must be real and the end may not precede the begin; a side that is
-    # not given is the command's default window edge (see the SQL below:
-    # five minutes ago, one minute ahead; the command takes the bare date,
-    # so the default edge is cut back to the day)
-    _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d')" "$(date -d '+1 minute' +'%Y-%m-%d')" date || return 2
+    # a date/time must be real and the end may not precede the begin; a side
+    # that is not given is the command's default window edge (see the SQL
+    # below: five minutes ago, one minute ahead, both truncated to the minute).
+    # The bare-date-only rule lasted one day (2026-12-30): it existed because
+    # the -v values were passed to psql UNQUOTED, so a time of day split into
+    # a stray word. The values are passed as a quoted array now, so the full
+    # 'YYYY-MM-DD HH:MM:SS' form (the shape the prompts' own defaults use,
+    # user 2026-12-31) is accepted again.
+    _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d %H:%M:%S')" "$(date -d '+1 minute' +'%Y-%m-%d %H:%M:%S')" || return 2
     [ -n "$_vb_b$_vb_e$_vb_n" ] && _vb_cli=1
     _vb_sql=$(mktemp /tmp/vb_slow.XXXXXX.sql) || { echo "Error: mktemp failed" >&2; return 1; }
     trap 'rm -f "$_vb_sql"' RETURN
@@ -8397,12 +8403,12 @@ run_slow() {
         read -r -p "Enter begin date: " _vb_b
         read -r -p "Enter end date: " _vb_e
         read -r -p "Enter top_n: " _vb_n
-        _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d')" "$(date -d '+1 minute' +'%Y-%m-%d')" date || return 2
+        _vb_check_window "$_vb_b" "$_vb_e" "$(date -d '-5 minutes' +'%Y-%m-%d %H:%M:%S')" "$(date -d '+1 minute' +'%Y-%m-%d %H:%M:%S')" || return 2
         if [ -n "$_vb_n" ]; then
             _vb_uint_ok "$_vb_n" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$_vb_n'" >&2; return 2; }
             _vb_uint_norm _vb_n
         fi
-        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e -v top_n=$_vb_n"
+        _vb_pv=(-v "begin_date=$_vb_b" -v "end_date=$_vb_e" -v "top_n=$_vb_n")
     fi
     {
         cat <<'VBSLOWEOF'
@@ -8471,12 +8477,15 @@ order by 1,execs*db_ms desc;
 VBSLOWEOF
     } > "$_vb_sql"
     if [ "$_vb_cli" = "1" ]; then
-        # a value given on the command line wins; the others keep the SQL default
-        _vb_pv="-v begin_date=$_vb_b -v end_date=$_vb_e -v top_n=$_vb_n"
+        # a value given on the command line wins; the others keep the SQL default.
+        # Quoted array elements: a time of day contains a space and must reach
+        # psql as ONE word (the unquoted string form is what forced the
+        # bare-date-only rule that broke 'slow -b ... 10:00:00' on 2026-12-30).
+        _vb_pv=(-v "begin_date=$_vb_b" -v "end_date=$_vb_e" -v "top_n=$_vb_n")
     elif [ ! -t 0 ]; then
-        _vb_pv="-v begin_date= -v end_date= -v top_n="
+        _vb_pv=(-v "begin_date=" -v "end_date=" -v "top_n=")
     fi
-    psql $_vb_pv -d postgres -P footer=off -f "$_vb_sql"
+    psql "${_vb_pv[@]}" -d postgres -P footer=off -f "$_vb_sql"
     _vb_rc=$?
     rm -f "$_vb_sql"
     return $_vb_rc
