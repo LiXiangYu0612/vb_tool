@@ -5634,7 +5634,7 @@ run_memhist() {
     local _vb_x
     for _vb_x in "${begin_time}" "${end_time}"; do
         [[ -n "$_vb_x" ]] || continue
-        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD' or 'YYYY-MM-DD HH[:MM[:SS]]')" >&2; return 2; }
     done
     if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
         echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
@@ -6704,7 +6704,7 @@ run_wdr_tabstat() {
     local _vb_x
     for _vb_x in "${begin_time}" "${end_time}"; do
         [[ -n "$_vb_x" ]] || continue
-        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD' or 'YYYY-MM-DD HH[:MM[:SS]]')" >&2; return 2; }
     done
     if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
         echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
@@ -6958,7 +6958,7 @@ run_wdr_topsql() {
     local _vb_x
     for _vb_x in "${begin_time}" "${end_time}"; do
         [[ -n "$_vb_x" ]] || continue
-        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD' or 'YYYY-MM-DD HH[:MM[:SS]]')" >&2; return 2; }
     done
     if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
         echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
@@ -7223,7 +7223,7 @@ run_wdr_summary() {
     local _vb_x
     for _vb_x in "${begin_time}" "${end_time}"; do
         [[ -n "$_vb_x" ]] || continue
-        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD' or 'YYYY-MM-DD HH[:MM[:SS]]')" >&2; return 2; }
     done
     if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
         echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
@@ -7495,7 +7495,7 @@ run_wdr_event() {
     local _vb_x
     for _vb_x in "${begin_time}" "${end_time}"; do
         [[ -n "$_vb_x" ]] || continue
-        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')" >&2; return 2; }
+        _vb_valid_ts "$_vb_x" || { echo "Error: invalid time '$_vb_x' (expected 'YYYY-MM-DD' or 'YYYY-MM-DD HH[:MM[:SS]]')" >&2; return 2; }
     done
     if [[ -n "${begin_time}" && -n "${end_time}" ]] && (( $(date -d "${begin_time}" +%s) > $(date -d "${end_time}" +%s) )); then
         echo "Error: end time '${end_time}' is earlier than begin time '${begin_time}'" >&2; return 2
@@ -50878,10 +50878,13 @@ _vb_valid_ts() {
         *) return 1 ;;                         # letters, ';' etc. are never a date
     esac
     # the time parsers of the wdr commands take HH, HH:MM or HH:MM:SS and nothing
-    # else; "2026-12-30 1230" used to pass here and fail later with rc=1
+    # else; "2026-12-30 1230" used to pass here and fail later with rc=1.
+    # 1-2 digit fields are accepted (2026-12-31): GNU date parses "9:00" fine and
+    # the pre-2026-12-30 code let it through -- the 2-digit-only rule written in
+    # the same round rejected input that used to work ("9:00", "10:5").
     case "$t" in
-        ""|[0-9][0-9]|[0-9][0-9]:[0-9][0-9]|[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
-        *) return 1 ;;
+        "") ;;
+        *) [[ "$t" =~ ^[0-9]{1,2}(:[0-9]{1,2}(:[0-9]{1,2})?)?$ ]] || return 1 ;;
     esac
     [ "$(date -d "$d" +%Y-%m-%d 2>/dev/null)" = "$d" ] || return 1
     [ -z "$t" ] || date -d "$d $t" +%s 2>/dev/null >/dev/null
@@ -50895,7 +50898,7 @@ _vb_valid_ts() {
 #   A fifth argument "date" accepts the bare date only (slow and tps pass the
 #   values to psql as unquoted words, so a time of day would split there).
 _vb_check_window() {
-    local b="$1" e="$2" x mb="" me="" vd=_vb_valid_ts form="YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS'"
+    local b="$1" e="$2" x mb="" me="" vd=_vb_valid_ts form="YYYY-MM-DD or 'YYYY-MM-DD HH[:MM[:SS]]'"
     [ "${5:-}" = date ] && { vd=_vb_valid_date; form="YYYY-MM-DD"; }
     for x in "$b" "$e"; do
         [ -z "$x" ] && continue
