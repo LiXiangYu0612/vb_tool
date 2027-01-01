@@ -12136,6 +12136,11 @@ run_collect_log(){
         logname="vblog_$(date +%Y%m%d_%H%M%S)"
     fi
     output_dir="/tmp/$logname"
+    # safe_exec appends every failed collection step here; the summary at the
+    # end of the collection is built from it and it ships inside the bundle
+    VB_CL_FAILLOG="$output_dir/collect_log_failed_steps.txt"
+    export VB_CL_FAILLOG
+    mkdir -p "$output_dir" && : > "$VB_CL_FAILLOG"
 	
     case "$collect_type" in
         self)
@@ -12156,6 +12161,8 @@ run_collect_log_self() {
     echo "[INFO ] Collecting logs ($begin_time ~ $end_time)..."
     run_collect_log_nodes_info "$local_hostname"
     local _vb_cl_rc=$?
+    local _vb_cl_stepfail=0
+    _vb_collect_log_failed_summary || _vb_cl_stepfail=1
 
     # Logfile Check
     echo "--------------------------------------------------------------"
@@ -12168,6 +12175,10 @@ run_collect_log_self() {
         fi
         rm -rf "$output_dir"
         echo "--------------------------------------------------------------"
+        if [ "$_vb_cl_stepfail" -ne 0 ]; then
+            echo "[WARN ] Logs collected to \"/tmp/${logname}.tar.gz\" . Size: $(du -sh "/tmp/${logname}.tar.gz" | cut -f1) -- with failed steps, see above"
+            exit 1
+        fi
         echo "[SUCCESS] Logs collected to \"/tmp/${logname}.tar.gz\" . Size: $(du -sh "/tmp/${logname}.tar.gz" | cut -f1)"
     else
         echo "[ERROR] Logs collection failed"
@@ -12204,6 +12215,8 @@ run_collect_log_all() {
             echo "[ERROR] Collection failed on:$_vb_fail_hosts -- raw files kept at $output_dir" >&2
             exit 1
         fi
+        local _vb_cl_stepfail=0
+        _vb_collect_log_failed_summary || _vb_cl_stepfail=1
     else
         echo "[ERROR] Non-Has3.x environment detected. Remove '-g' to collect local logs only."
         exit 1
@@ -12218,6 +12231,10 @@ run_collect_log_all() {
     fi
     rm -rf "$output_dir"
     echo "--------------------------------------------------------------"
+    if [ "$_vb_cl_stepfail" -ne 0 ]; then
+        echo "[WARN ] Logs collected to \"/tmp/${logname}.tar.gz\" . Size: $(du -sh "/tmp/${logname}.tar.gz" | cut -f1) -- with failed steps, see above"
+        exit 1
+    fi
     echo "[SUCCESS] Logs collected to \"/tmp/${logname}.tar.gz\" . Size: $(du -sh "/tmp/${logname}.tar.gz" | cut -f1)"
 }
 
@@ -12505,7 +12522,30 @@ safe_exec() {
         # FAILURE: Print the error in red on a new line to ensure it is not overwritten by subsequent progress updates.
         printf "\n\033[0;31m[ERROR] Progress: %-${width}s [FAILED]\033[0m\n" "$title" >&2
         printf "        >> %s\n" "$(echo "$result" | head -n 1)" >&2
+        # collect_log keeps every failed step in VB_CL_FAILLOG: the summary and
+        # the exit status at the end of a collection are read from that file (a
+        # counter in a variable would be lost in a subshell)
+        if [ -n "${VB_CL_FAILLOG:-}" ]; then
+            mkdir -p "$(dirname "$VB_CL_FAILLOG")" 2>/dev/null
+            printf '%s | %s | CMD: %s | rc=%s\n' "$(date '+%H:%M:%S')" "$title" "$cmd" "$ret" >> "$VB_CL_FAILLOG"
+            printf '%s\n' "$result" | head -n 10 | sed 's/^/    /' >> "$VB_CL_FAILLOG"
+            if [ "$(printf '%s\n' "$result" | wc -l)" -gt 10 ]; then
+                printf '    (... %s more lines)\n' "$(( $(printf '%s\n' "$result" | wc -l) - 10 ))" >> "$VB_CL_FAILLOG"
+            fi
+        fi
     fi
+}
+
+# summary of the steps safe_exec recorded; rc 1 when there was at least one
+_vb_collect_log_failed_summary() {
+    [ -n "${VB_CL_FAILLOG:-}" ] && [ -s "$VB_CL_FAILLOG" ] || return 0
+    local n
+    n=$(grep -c ' | CMD: ' "$VB_CL_FAILLOG" 2>/dev/null)
+    echo "------------------------------------------------------------------"
+    printf '[WARN ] %s collection step(s) FAILED -- the bundle is incomplete:\n' "$n"
+    sed -n "s/^[^|]* | \\(.*\\) | CMD: .*/          - \\1/p" "$VB_CL_FAILLOG"
+    echo "          command, exit status and output of each: collect_log_failed_steps.txt inside the bundle"
+    return 1
 }
 
 run_collect_log_osinfo() {
