@@ -39330,6 +39330,17 @@ _awr_collect() {
         [ -r /sys/class/dmi/id/sys_vendor ]   && echo "vendor $(cat /sys/class/dmi/id/sys_vendor)"
         [ -r /sys/class/dmi/id/product_name ] && echo "product $(cat /sys/class/dmi/id/product_name)"
     } > "$osd/dmi" 2>/dev/null
+    # OS of the COLLECTING host, "<PRETTY_NAME> <kernel release>" -- the same
+    # text the report header shows. Without it the header read /etc/os-release
+    # of whatever machine rendered the report.
+    {
+        _osr=""
+        if [ -r /etc/os-release ]; then _osr=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-}"); fi
+        [ -n "$_osr" ] || _osr=$(uname -s 2>/dev/null)
+        _kr=$(uname -r 2>/dev/null)
+        case "$_osr" in *"$_kr"*) ;; *) [ -n "$_kr" ] && _osr="$_osr $_kr" ;; esac
+        echo "$_osr"
+    } > "$osd/osrelease" 2>/dev/null
     # ---- DB reachability probe + bounded timeouts ----
     # One cheap probe before ~30 psql invocations below (heredoc + per-db object
     # loops + meta queries): if the DB is unreachable, fail fast ONCE instead of
@@ -40071,6 +40082,31 @@ def psql_show(guc):
     except Exception:
         return ""
 
+def _snap_pg_settings(win, phase):
+    """pg_settings rows captured in a snapshot (phase = begin/end); [] when that
+    snapshot was taken before pg_settings was captured."""
+    rows = win["db"].get((phase, "pg_settings"), [])
+    return rows if isinstance(rows, list) else []
+
+def _snap_setting(win, phase, name):
+    for r in _snap_pg_settings(win, phase):
+        if r.get("name") == name:
+            return (r.get("setting") or "").strip()
+    return ""
+
+def _decode_pg_setting(setting, unit):
+    """pg_settings setting + unit as one readable value."""
+    if unit == "8kB":
+        try:
+            return "%dkB" % (int(float(setting)) * 8)
+        except Exception:
+            return "%s kB" % setting
+    return "%s%s" % (setting, unit if unit else "")
+
+_MEM_GUC_NAMES = ('maintenance_work_mem', 'work_mem', 'shared_buffers', 'max_process_memory', 'wal_buffers',
+                  'effective_cache_size', 'cstore_buffers', 'segment_buffers', 'temp_buffers',
+                  'local_syscache_threshold', 'max_connections')
+
 def fetch_meminfo():
     """Parse /proc/meminfo into {field: kB_int}. Empty if unavailable."""
     fields = {}
@@ -40138,7 +40174,7 @@ def load_window(d):
         except Exception:
             w["meta"] = {}
     for phase in ("begin", "end"):
-        for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup"):
+        for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup", "osrelease"):
             p = os.path.join(d, "os", phase, f)
             w["os"][(phase, f)] = _read_os_text(p) if os.path.isfile(p) else ""
         for t in ("statement", "statement_mem", "wait_events", "instance_time", "database", "pagewriter",
@@ -40169,7 +40205,7 @@ def load_snap(d, tables=None):
             s["meta"] = json.load(open(mp))
         except Exception:
             s["meta"] = {}
-    for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup"):
+    for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup", "osrelease"):
         p = os.path.join(d, "os", f)
         s["os"][f] = _read_os_text(p) if os.path.isfile(p) else ""
     _DB_TABLES = ("statement", "statement_mem", "wait_events", "instance_time", "database", "pagewriter",
@@ -40272,7 +40308,7 @@ def build_window_from_snaps(begin_dir, end_dir, sqltext_root=None, load_sqltext=
     b = load_snap(begin_dir, db_tables)
     e = load_snap(end_dir, db_tables)
     win = {"meta": {}, "os": {}, "db": {}}
-    for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup"):
+    for f in ("stat", "net_dev", "net_snmp", "net_netstat", "diskstats", "interrupts", "softirqs", "vmstat", "loadavg", "meminfo", "cpuinfo", "numa", "blockdev_meta", "netdev_meta", "dmi", "softnet_stat", "buddyinfo", "bonding", "net_rtt", "df_fs", "dirsz", "file_nr", "db_proc", "limits", "db_fd_types", "db_tcp_states", "sysctl", "dmesg", "irq_affinity", "irq_node", "db_numa_maps", "db_cgroup", "osrelease"):
         win["os"][("begin", f)] = b["os"].get(f, "")
         win["os"][("end", f)] = e["os"].get(f, "")
     for t in ("statement", "statement_mem", "wait_events", "instance_time", "database", "pagewriter",
@@ -40362,14 +40398,16 @@ def build_window_from_snaps(begin_dir, end_dir, sqltext_root=None, load_sqltext=
                 continue
     return win
 
-def _os_version():
-    """Host OS string for the report header, read at RENDER time -- the OS is
-    a host-level fact and snaps live on this host in the normal awrrpt flow,
-    so render-time == collection host; reading it here also covers snaps taken
-    before the header had an OS row (no meta backfill needed). Source =
-    /etc/os-release PRETTY_NAME (present everywhere incl. Kylin; redhat-release
-    is NOT relied on -- some Kylin builds lack it), uname -sr fallback; kernel
-    release appended."""
+def _os_version(txt=""):
+    """Host OS string for the report header. First choice: the osrelease file of
+    the snapshot, which the collector writes from /etc/os-release and uname of
+    the COLLECTING host. Snapshots taken before that file existed fall back to
+    reading the machine that renders the report, which is only right when it
+    is the same machine (/etc/os-release PRETTY_NAME, uname -sr fallback,
+    kernel release appended)."""
+    txt = (txt or "").strip()
+    if txt:
+        return txt
     import platform
     v = ""
     try:
@@ -44109,7 +44147,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append('<div class="note">%s</div>' % esc(_line))
 
     # ================= Report Summary =================
-    _compat_raw = psql_show("sql_compatibility")
+    # the snapshot carries pg_settings: show the compatibility of the instance
+    # that was measured. The database on the rendering host is only asked for
+    # snapshots taken before pg_settings was captured.
+    _compat_raw = _snap_setting(win, "end", "sql_compatibility") or psql_show("sql_compatibility")
     _compat = {"A": "A (Oracle)", "B": "B (MySQL)", "C": "C (MySQL)",
                "PG": "PG (PostgreSQL)"}.get(_compat_raw, _compat_raw) or "?"
     parts.append(
@@ -44129,7 +44170,7 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         '</table></div>' % (
             esc(m.get("db_name") or m.get("name") or "?"), esc(m.get("db_role", "?")), esc(_compat),
             esc(m.get("db_version", "?") or "?"), esc(m.get("vb_tool_version", "?")), esc(_GEN_VER),
-            esc(m.get("hostname", "?")), esc(_os_version()),
+            esc(m.get("hostname", "?")), esc(_os_version(win["os"].get(("end", "osrelease"), ""))),
             esc(m.get("db_start_time") or "-"),
             esc(str(m.get("port") or "-")),
             esc(m.get("snap_id_begin", "?")), esc(m.get("begin_ts", "?")),
@@ -45927,12 +45968,24 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                 fmt_fn(_bv), fmt_fn(_ev), fmt_fn(_ev - _bv))
             parts.append('<tr>' + _cells + '</tr>')
         parts.append('</table>')
-    qtable("Memory GUCs",
-           "SELECT name, decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) AS setting "
-           "FROM pg_settings WHERE name IN ("
-           "'maintenance_work_mem','work_mem','shared_buffers','max_process_memory',"
-           "'wal_buffers','effective_cache_size','cstore_buffers','segment_buffers',"
-           "'temp_buffers','local_syscache_threshold','max_connections') ORDER BY name")
+    # memory GUCs from the end snapshot's pg_settings; the database on the
+    # rendering host is only asked for snapshots taken before pg_settings was
+    # captured
+    _mg_rows = [(r["name"], _decode_pg_setting(r.get("setting", ""), r.get("unit", "")))
+                for r in _snap_pg_settings(win, "end") if r.get("name") in _MEM_GUC_NAMES]
+    if _mg_rows:
+        sub("Memory GUCs")
+        parts.append('<table class="t"><tr><th>Name</th><th>Setting</th></tr>')
+        for _n, _v in sorted(_mg_rows):
+            parts.append('<tr><td>%s</td><td>%s</td></tr>' % (esc(_n), esc(_v)))
+        parts.append('</table>')
+    else:
+        qtable("Memory GUCs",
+               "SELECT name, decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) AS setting "
+               "FROM pg_settings WHERE name IN ("
+               "'maintenance_work_mem','work_mem','shared_buffers','max_process_memory',"
+               "'wal_buffers','effective_cache_size','cstore_buffers','segment_buffers',"
+               "'temp_buffers','local_syscache_threshold','max_connections') ORDER BY name")
     be_table("Total Memory by Type",
              win["db"].get(("begin", "memory_node_detail"), []),
              win["db"].get(("end", "memory_node_detail"), []),
@@ -46471,9 +46524,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                          're-collect texts for still-running SQL. Numbers are unaffected.</div>')
         parts.append('</table>')
 
-    # ================= Database Parameters (pg_settings, live query) =================
+    # ================= Database Parameters (pg_settings of the end snapshot) =================
     sec("Database Parameters", fold=True)
-    pgset = fetch_pg_settings()
+    # the live query is only for snapshots taken before pg_settings was captured
+    pgset = _snap_pg_settings(win, "end") or fetch_pg_settings()
     parts.append('<table class="t params"><colgroup>'
                  '<col style="width:24%"><col style="width:14%"><col style="width:12%"><col style="width:50%">'
                  '</colgroup><tr><th>Name</th><th>Setting</th>'
@@ -46726,9 +46780,15 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append('<div class="note">%s</div>' % esc(_l))
 
     # ================= Report Summary =================
-    _compat_raw = psql_show("sql_compatibility")
+    # compatibility of the measured instance(s), from the snapshots' pg_settings;
+    # "P1 / P2" when the two periods were not run in the same mode
+    _compat_1 = _snap_setting(win1, "end", "sql_compatibility")
+    _compat_raw = _snap_setting(win2, "end", "sql_compatibility") or _compat_1 or psql_show("sql_compatibility")
     _compat = {"A": "A (Oracle)", "B": "B (MySQL)", "C": "C (MySQL)",
                "PG": "PG (PostgreSQL)"}.get(_compat_raw, _compat_raw) or "?"
+    if _compat_1 and _compat_1 != _compat_raw:
+        _compat = "%s / %s" % ({"A": "A (Oracle)", "B": "B (MySQL)", "C": "C (MySQL)",
+               "PG": "PG (PostgreSQL)"}.get(_compat_1, _compat_1), _compat)
     parts.append(
         '<div class="rhead"><div class="title">Vastbase Performance AWR Diff Report</div>'
         '<table><tr><th>Instance Name</th><th>Host Name</th><th>OS Version</th><th>DB Role</th><th>DB Compatibility</th></tr>'
@@ -46741,7 +46801,7 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         '<tr><td>DB Time (s):</td><td></td><td class="c">%s / %s</td><td class="n">Delta %s</td></tr>'
         '</table></div>' % (
             esc(m2.get("db_name") or m2.get("name") or "?"), esc(m2.get("hostname", "?")),
-            esc(_os_version()),
+            esc(_os_version(win2["os"].get(("end", "osrelease"), "") or win1["os"].get(("end", "osrelease"), ""))),
             (lambda r1, r2: r1 if r1 == r2 else "%s / %s" % (r1, r2))(
                 m1.get("db_role", "?"), m2.get("db_role", "?")),
             esc(_compat),
@@ -47193,18 +47253,33 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
 
     # ================= Database Memory =================
     sec("Database Memory")
-    sub("Memory GUCs - live")
-    _rows = psql_query("SELECT name, decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) AS setting "
-                       "FROM pg_settings WHERE name IN ('maintenance_work_mem','work_mem','shared_buffers',"
-                       "'max_process_memory','wal_buffers','effective_cache_size','cstore_buffers',"
-                       "'segment_buffers','temp_buffers','local_syscache_threshold','max_connections') ORDER BY name")
-    if not _rows:
-        parts.append('<div class="note">no data</div>')
-    else:
-        parts.append('<table class="t"><tr><th>Name</th><th>Setting</th></tr>')
-        for r in _rows:
-            parts.append('<tr><td>%s</td><td>%s</td></tr>' % (esc(r.get("name", "")), esc(r.get("setting", ""))))
+    # memory parameters come from the snapshots' pg_settings (P1 = end of period
+    # 1, P2 = end of period 2); the database on the rendering host is only asked
+    # when neither snapshot carries pg_settings
+    _mg1 = dict((r["name"], _decode_pg_setting(r.get("setting", ""), r.get("unit", "")))
+                for r in _snap_pg_settings(win1, "end") if r.get("name") in _MEM_GUC_NAMES)
+    _mg2 = dict((r["name"], _decode_pg_setting(r.get("setting", ""), r.get("unit", "")))
+                for r in _snap_pg_settings(win2, "end") if r.get("name") in _MEM_GUC_NAMES)
+    if _mg1 or _mg2:
+        sub("Memory GUCs")
+        parts.append('<table class="t"><tr><th>Name</th><th>P1</th><th>P2</th></tr>')
+        for _n in sorted(set(_mg1) | set(_mg2)):
+            parts.append('<tr><td>%s</td><td>%s</td><td>%s</td></tr>'
+                         % (esc(_n), esc(_mg1.get(_n, "-")), esc(_mg2.get(_n, "-"))))
         parts.append('</table>')
+    else:
+        sub("Memory GUCs - live")
+        _rows = psql_query("SELECT name, decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(unit,' '))) AS setting "
+                           "FROM pg_settings WHERE name IN ('maintenance_work_mem','work_mem','shared_buffers',"
+                           "'max_process_memory','wal_buffers','effective_cache_size','cstore_buffers',"
+                           "'segment_buffers','temp_buffers','local_syscache_threshold','max_connections') ORDER BY name")
+        if not _rows:
+            parts.append('<div class="note">no data</div>')
+        else:
+            parts.append('<table class="t"><tr><th>Name</th><th>Setting</th></tr>')
+            for r in _rows:
+                parts.append('<tr><td>%s</td><td>%s</td></tr>' % (esc(r.get("name", "")), esc(r.get("setting", ""))))
+            parts.append('</table>')
     def _grp(rows, key, val, key_norm=None):
         out = {}
         for r in rows:
