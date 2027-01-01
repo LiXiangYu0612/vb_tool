@@ -6516,9 +6516,9 @@ coalesce(round((parse_time+plan_time+rewrite_time)/1e3/nullif(n_calls,0),1)::tex
 coalesce(round(pl_execution_time/1e3/nullif(n_calls,0),1)::text,'-') avg_plsql_ms,
 coalesce(round(sort_time/1e3/nullif(n_calls,0),1)::text,'-') a_sort_ms,
 coalesce(round(hash_time/1e3/nullif(n_calls,0),1)::text,'-') a_hash_ms,
-coalesce(round(n_blocks_fetched/nullif(n_calls,0),1)::text,'-') avg_cr,
-coalesce(round((n_blocks_fetched-n_blocks_hit)/nullif(n_calls,0),1)::text,'-') avg_pr,
-coalesce(round((n_returned_rows+n_tuples_inserted+n_tuples_updated+n_tuples_deleted)/nullif(n_calls,0),1)::text,'-') avg_rows
+coalesce(round(n_blocks_fetched::numeric/nullif(n_calls,0),1)::text,'-') avg_cr,
+coalesce(round((n_blocks_fetched-n_blocks_hit)::numeric/nullif(n_calls,0),1)::text,'-') avg_pr,
+coalesce(round((n_returned_rows+n_tuples_inserted+n_tuples_updated+n_tuples_deleted)::numeric/nullif(n_calls,0),1)::text,'-') avg_rows
 FROM dbe_perf.statement WHERE unique_sql_id=:'unique_sql_id';
 \echo '====================================='
 \echo 'slow statement_history from sysdate-3'
@@ -6578,9 +6578,9 @@ round(db_time/1e3/n_calls,1) avg_db_ms,
 round(execution_time/1e3/n_calls,1) avg_et_ms,
 round(cpu_time/1e3/n_calls,1) avg_cpu_ms,
 round(data_io_time/1e3/n_calls,1) avg_io_ms,
-round(n_blocks_fetched/n_calls,1) avg_cr,
-round((n_blocks_fetched-n_blocks_hit)/n_calls,1) avg_pr,
-round((n_returned_rows+n_insert_rows+n_update_rows+n_delete_rows)/n_calls,1) avg_rows
+round(n_blocks_fetched::numeric/nullif(n_calls,0),1) avg_cr,
+round((n_blocks_fetched-n_blocks_hit)::numeric/nullif(n_calls,0),1) avg_pr,
+round((n_returned_rows+n_insert_rows+n_update_rows+n_delete_rows)::numeric/nullif(n_calls,0),1) avg_rows
 from 
 (SELECT snap_user_name,to_char(start_ts,'yyyy-mm-dd hh24:mi:ss') snap_time, start_ts,
     snap_n_calls-coalesce(lag(snap_n_calls)over(partition by snap_user_name,snap_unique_sql_id order by a.snapshot_id),0) n_calls,
@@ -7112,8 +7112,8 @@ round(total_elapse_time/1e3/n_calls,1) avg_tt_ms,
 round(execution_time/1e3/n_calls,1) avg_et_ms,
 round(cpu_time/1e3/n_calls,1) avg_cpu_ms,
 round(data_io_time/1e3/n_calls,1) avg_io_ms,
-round(n_blocks_fetched/n_calls,1) avg_cr,
-round((n_blocks_fetched-n_blocks_hit)/n_calls,1) avg_pr,
+round(n_blocks_fetched::numeric/nullif(n_calls,0),1) avg_cr,
+round((n_blocks_fetched-n_blocks_hit)::numeric/nullif(n_calls,0),1) avg_pr,
 round(100*ratio_to_report(total_elapse_time)over(partition by snapshot_id),1) time_pct,
 round(100*ratio_to_report(cpu_time)over(partition by snapshot_id),1)  cpu_pct,
 round(100*ratio_to_report(data_io_time)over(partition by snapshot_id),1) io_pct,
@@ -7690,8 +7690,8 @@ select /*+set(enable_mergejoin off) set(enable_nestloop off) set(enable_index_ne
        event_type,
        round(wait_time/1e6,1) wait_time_s, 
        waits, 
-       case when is_cpu = 1 then null else round(wait_time/waits/1e3,1) end as avg_wait_ms,
-       case when db_time>0 then concat(round(100*(wait_time/db_time),1),'%') end db_time_pct
+       case when is_cpu = 1 then null else round(wait_time::numeric/waits/1e3,1) end as avg_wait_ms,
+       case when db_time>0 then concat(round(100*(wait_time::numeric/db_time),1),'%') end db_time_pct
 from time_range a, time_model b, ranked_events c 
 where a.snapshot_id = b.snapshot_id 
   and a.snapshot_id = c.snapshot_id
@@ -7840,7 +7840,7 @@ j as (
 )
 select /*+set(enable_mergejoin off) set(enable_nestloop off) set(enable_index_nestloop off)*/
        time_range, round(db_time/1e6,1) db_time_s, waits,
-       round(wait_time/1e6,1) wait_time_s, round(wait_time/waits/1e3,1) avg_wait_ms
+       round(wait_time/1e6,1) wait_time_s, round(wait_time::numeric/waits/1e3,1) avg_wait_ms
 from j
 union all
 select concat('TOTAL (N=',count(*),')'), round(sum(db_time)/1e6,1), sum(waits), round(sum(wait_time)/1e6,1), round(sum(wait_time)/sum(waits)/1e3,1)
@@ -32509,9 +32509,9 @@ coalesce(round((parse_time+plan_time+rewrite_time)/1e3/nullif(n_calls,0),1)::tex
 coalesce(round(pl_execution_time/1e3/nullif(n_calls,0),1)::text,'-') avg_plsql_ms,
 coalesce(round(sort_time/1e3/nullif(n_calls,0),1)::text,'-') a_sort_ms,
 coalesce(round(hash_time/1e3/nullif(n_calls,0),1)::text,'-') a_hash_ms,
-coalesce(round(n_blocks_fetched/nullif(n_calls,0),1)::text,'-') avg_cr,
-coalesce(round((n_blocks_fetched-n_blocks_hit)/nullif(n_calls,0),1)::text,'-') avg_pr,
-coalesce(round((n_returned_rows+n_tuples_inserted+n_tuples_updated+n_tuples_deleted)/nullif(n_calls,0),1)::text,'-') avg_rows
+coalesce(round(n_blocks_fetched::numeric/nullif(n_calls,0),1)::text,'-') avg_cr,
+coalesce(round((n_blocks_fetched-n_blocks_hit)::numeric/nullif(n_calls,0),1)::text,'-') avg_pr,
+coalesce(round((n_returned_rows+n_tuples_inserted+n_tuples_updated+n_tuples_deleted)::numeric/nullif(n_calls,0),1)::text,'-') avg_rows
 FROM dbe_perf.statement WHERE unique_sql_id=:'unique_sql_id';
 \echo '====================================='
 \echo 'slow statement_history from sysdate-3'
@@ -32572,9 +32572,9 @@ round(db_time/1e3/n_calls,1) avg_db_ms,
 round(execution_time/1e3/n_calls,1) avg_et_ms,
 round(cpu_time/1e3/n_calls,1) avg_cpu_ms,
 round(data_io_time/1e3/n_calls,1) avg_io_ms,
-round(n_blocks_fetched/n_calls,1) avg_cr,
-round((n_blocks_fetched-n_blocks_hit)/n_calls,1) avg_pr,
-round((n_returned_rows+n_insert_rows+n_update_rows+n_delete_rows)/n_calls,1) avg_rows
+round(n_blocks_fetched::numeric/nullif(n_calls,0),1) avg_cr,
+round((n_blocks_fetched-n_blocks_hit)::numeric/nullif(n_calls,0),1) avg_pr,
+round((n_returned_rows+n_insert_rows+n_update_rows+n_delete_rows)::numeric/nullif(n_calls,0),1) avg_rows
 from
 (SELECT snap_user_name,to_char(start_ts,'yyyy-mm-dd hh24:mi:ss') snap_time, start_ts,
     snap_n_calls-coalesce(lag(snap_n_calls)over(partition by snap_user_name,snap_unique_sql_id order by a.snapshot_id),0) n_calls,
