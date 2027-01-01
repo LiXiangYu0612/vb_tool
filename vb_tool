@@ -36279,6 +36279,9 @@ run_sqlpatch() {
             | awk 'NF { printf "%s ", $0 }')
         hint="${hint% }"
         [ -n "$hint" ] || { echo "Error: -h produced an empty hint after normalization" >&2; return 2; }
+        # leading whitespace first: an outline block copied with its indentation
+        # starts with "    /*+", which the wrapper test below must still see
+        hint="${hint#"${hint%%[![:space:]]*}"}"
         case "$hint" in
         '/*+'*'*/') hint="${hint#/\*+}"; hint="${hint%\*/}"; hint="${hint#"${hint%%[![:space:]]*}"}"; hint="${hint%"${hint##*[![:space:]]}"}";;
         esac
@@ -36324,7 +36327,10 @@ run_sqlpatch() {
         # gs_sql_patch that show the state run with ON_ERROR_STOP off, so a
         # failing display query neither blocks the action nor changes rc
         # (independent review, 2026-12-30).
-        psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF' || return 1
+        # stdout+stderr are kept and printed as a whole below: the status is
+        # decided after the output was looked at
+        local _sp_out _sp_rc=0
+        _sp_out=$(psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" -v h="$hint" <<'SQLEOF' 2>&1
 \echo '=========================='
 \echo 'create_hint_sql_patch'
 \echo '=========================='
@@ -36334,8 +36340,18 @@ SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(hint_string, '-') AS hint_string
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
+        ) || _sp_rc=$?
+        printf '%s\n' "$_sp_out"
+        [ "$_sp_rc" -eq 0 ] || return 1
+        # the engine reports a patch it could not build as a WARNING plus
+        # created = f, not as an SQL error: psql exits 0, so the flag decides
+        if printf '%s\n' "$_sp_out" | grep -qx '[[:space:]]*f'; then
+            echo "Error: the engine did not create the patch (created = f), see the WARNING above" >&2
+            return 1
+        fi
     elif [ "$act" = abort ]; then
-        psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" <<'SQLEOF' || return 1
+        local _sp_out _sp_rc=0
+        _sp_out=$(psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" <<'SQLEOF' 2>&1
 \echo '=========================='
 \echo 'create_abort_sql_patch'
 \echo '=========================='
@@ -36345,6 +36361,13 @@ SELECT patch_name, unique_sql_id, enable, abort, status,
        coalesce(description, '-') AS description
 FROM gs_sql_patch WHERE unique_sql_id = :'i'::bigint;
 SQLEOF
+        ) || _sp_rc=$?
+        printf '%s\n' "$_sp_out"
+        [ "$_sp_rc" -eq 0 ] || return 1
+        if printf '%s\n' "$_sp_out" | grep -qx '[[:space:]]*f'; then
+            echo "Error: the engine did not create the abort patch (created = f), see the WARNING above" >&2
+            return 1
+        fi
     else
         local fn="${act}_sql_patch"
         psql -v ON_ERROR_STOP=1 -d "$db" -P footer=off -v n="$name" -v i="$uid" <<SQLEOF || return 1
