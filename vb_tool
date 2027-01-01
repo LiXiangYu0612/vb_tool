@@ -843,8 +843,8 @@ run_tps() {
     local _vb_b="" _vb_e="" _vb_pv=() _vb_sql _vb_rc _vb_cli=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
-            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
+            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value ('YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS')" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
+            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value ('YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS')" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
             --) shift; break ;;
             -*) echo "Error: unknown option '$1' (usage: vb_tool tps [-b <begin>] [-e <end>])" >&2; return 2 ;;
             *)  echo "Error: unexpected argument '$1' (usage: vb_tool tps [-b <begin>] [-e <end>])" >&2; return 2 ;;
@@ -8390,8 +8390,8 @@ run_slow() {
     local _vb_b="" _vb_e="" _vb_n="" _vb_pv=() _vb_sql _vb_rc _vb_cli=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
-            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value (YYYY-MM-DD)" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
+            -b) [ $# -ge 2 ] || { echo "Error: -b requires a value ('YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS')" >&2; return 2; }; _vb_b="$2"; shift 2 ;;
+            -e) [ $# -ge 2 ] || { echo "Error: -e requires a value ('YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS')" >&2; return 2; }; _vb_e="$2"; shift 2 ;;
             -n) [ $# -ge 2 ] || { echo "Error: -n requires a value (top N)" >&2; return 2; }
                 case "$2" in ''|0|*[!0-9]*) echo "Error: -n expects a positive integer, got '$2'" >&2; return 2 ;; esac
                 _vb_uint_ok "$2" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$2'" >&2; return 2; }
@@ -51124,8 +51124,8 @@ _vb_valid_ts() {
 #   not given takes the command's default, and the end may not precede the begin:
 #   "slow -e <a date in the past>" used to print an empty report with rc=0 because
 #   the begin defaulted to five minutes ago (independent review, 2026-12-30).
-#   A fifth argument "date" accepts the bare date only (slow and tps pass the
-#   values to psql as unquoted words, so a time of day would split there).
+#   A fifth argument "date" restricts both values to the bare date; no current
+#   caller passes it (slow and tps take the full form).
 _vb_check_window() {
     local b="$1" e="$2" x mb="" me="" vd=_vb_valid_ts form="YYYY-MM-DD or 'YYYY-MM-DD HH[:MM[:SS]]'"
     [ "${5:-}" = date ] && { vd=_vb_valid_date; form="YYYY-MM-DD"; }
