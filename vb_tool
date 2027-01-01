@@ -1183,8 +1183,11 @@ PYTHON_EOF
     fi
 
     python3 "$TEMP_SCRIPT" "$@"
+    _vb_py_rc=$?
 
+    # the status of python3 is the status of the command; the rm after it must not replace it
     rm -f "$TEMP_SCRIPT"
+    return $_vb_py_rc
 }
 
 xloghc_help() {
