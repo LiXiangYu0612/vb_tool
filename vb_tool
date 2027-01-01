@@ -3732,14 +3732,22 @@ iodiag_help() {
     echo ""
     echo "  Options:"
     echo "    -d <seconds>    Trace duration (default 60)"
-    echo "    -i <seconds>    Interval summary every N seconds (default 5, 0=off)"
+    echo "    -i <seconds>    Interval summary every N seconds (default 5, 0=off);"
+    echo "                    adds a latency heatmap"
+    echo "    -buffer-kb <KB> Trace only: per-CPU trace ring size in KB, 256..65536"
+    echo "                    (default: sized by the CPU count)"
+    echo "    -device <dev>   Analyze only: keep one device of a multi-device dump,"
+    echo "                    given as major,minor or name; may be repeated. A name"
+    echo "                    is resolved on the machine running the analysis"
     echo "    -v               Verbose: show per-I/O details"
     echo "    -level <lvl>     Filter: all, warn, error"
     echo "    -format <fmt>    Output: text, json"
     echo "    -V               Print version"
     echo ""
     echo "  Output:"
-    echo "    Report: /tmp/iodiag_<timestamp>.txt (or .json)"
+    echo "    Report: /tmp/iodiag_<timestamp>.txt (or .json), one file for all"
+    echo "            devices (json keeps one document per device)"
+    echo "    Screen: summary and report path only"
     echo "    DM multipath layer analysis: appended inside the DM device's report"
     echo ""
     echo "  Examples:"
@@ -3750,6 +3758,7 @@ iodiag_help() {
     echo "    vb_tool iodiag analyze sda.blktrace.*                # offline (no root)"
     echo "    sudo vb_tool iodiag trace /dev/sda -d 30 -format json # JSON report"
     echo "    vb_tool iodiag compare before.json after.json        # diff two JSON reports"
+    echo "    vb_tool iodiag analyze dump.blktrace.* -device 8,0    # one device of a multi-device dump"
     echo ""
     echo "  Report sections:"
     echo "    Disk info / Filesystem / Load Profile (IOPS,BW,latency P50/P99)"
@@ -3760,6 +3769,7 @@ iodiag_help() {
     echo ""
     echo "  Notes:"
     echo "    trace requires root (tracefs access); analyze/compare do not"
+    echo "    The usage text of the embedded binary: vb_tool iodiag analyze --help"
     echo "    Host-side only, does not touch the database"
 }
 
@@ -3787,12 +3797,16 @@ netdiag_help() {
     echo ""
     echo "  Subcommands:"
     echo "    capture -i <iface>       Capture + analyze in one command (root)"
-    echo "    analyze <pcap_file>       Analyze existing pcap/pcapng/tcpdump text (no root)"
+    echo "    analyze <files...>       Analyze existing pcap/pcapng/tcpdump text (no root);"
+    echo "                             several files or globs, ordered by first-packet time"
     echo "    <pcap_file>               Same as analyze (direct file also accepted)"
-    echo "    nstat [-d seconds]       Kernel counter window deltas only -- no capture, no root"
+    echo "    nstat [-d seconds]       Kernel counter window deltas only -- no capture, no root;"
+    echo "                             also connection states, listen queues and conntrack"
+    echo "                             at the start and the end of the window"
     echo "    dual <A.pcap> <B.pcap>   Dual-endpoint cross-delivery: match packets between"
     echo "                             two captures of the same window; flags INJECTED"
     echo "                             (seen at A, absent from sender's egress at B) / path loss"
+    echo "                             A is the session analysis side, B the verification side"
     echo "    - (stdin pipe)             Real-time pipe from tcpdump"
     echo ""
     echo "  capture options:"
@@ -3805,9 +3819,12 @@ netdiag_help() {
     echo "    -s <snap>         Snap length (default 0 = full packet)"
     echo ""
     echo "  analysis options:"
-    echo "    -seq <N>          Top N TCP sessions with per-packet timing diagram (text report)"
+    echo "    -seq <N>          Per-packet sequence diagrams of the first N TCP sessions"
+    echo "                      (default 3, 0 = off; text report only)"
     echo "    -level <lvl>      Minimum severity: error, warn, info, all"
     echo "    -format <fmt>     Output format: text, json"
+    echo "    -memlimit <bytes> Soft cap on the heap of the analyzer (Go GOMEMLIMIT),"
+    echo "                      0 = unlimited; default 1073741824 (1 GiB)"
     echo "    -V                Print version"
     echo ""
     echo "  capture built-in defaults (automatic, no need to remember):"
@@ -3854,6 +3871,7 @@ netdiag_help() {
     echo ""
     echo "  Notes:"
     echo "    capture requires root (tcpdump); offline analysis does not"
+    echo "    The usage text of the embedded binary: vb_tool netdiag analyze --help"
     echo "    pcap is kept for Wireshark manual review"
     echo "    Supports pcap, pcapng, and tcpdump text formats"
 }
@@ -54130,7 +54148,8 @@ esac
 
 # ============================================================
 # 嵌入式工具载荷存储(lazy-func 模式)
-# iodiag v1.3.14 / netdiag v1.2.10 双架构(bio_complete+流式读+overrun完整性)
+# iodiag / netdiag 双架构(bio_complete+流式读+overrun完整性)
+# 版本号不写在这里: 以 "vb_tool iodiag -V" / "vb_tool netdiag -V" 的输出为准
 # ============================================================
 _embed_store() {
     return 0
