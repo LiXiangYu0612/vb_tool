@@ -5390,7 +5390,7 @@ run_mem() {
            split_part(r,';',5)::int8 usedsize
     from unnest(string_to_array('${_vb_smd_data}', chr(10))) r
     where length(r) > 0)"
-    psql -q -d postgres -P footer=off <<EOF
+    psql -v ON_ERROR_STOP=1 -q -d postgres -P footer=off <<EOF
 \echo ====================
 \echo      memory guc
 \echo ====================
@@ -5732,7 +5732,7 @@ run_memhist() {
         fi
     fi
     
-    psql -d postgres -P footer=off <<EOF
+    psql -v ON_ERROR_STOP=1 -d postgres -P footer=off <<EOF
 \echo '==========================='
 \echo '   Memory Usage History'
 \echo '==========================='
@@ -5802,7 +5802,7 @@ run_show_privilege() {
     _pv+=(-v _db="$db_param")
     [ -n "$schema_param" ] && _pv+=(-v _schema="$schema_param")
 
-    psql -q -d "$db_param" -P footer=off "${_pv[@]}" <<EOF
+    psql -v ON_ERROR_STOP=1 -q -d "$db_param" -P footer=off "${_pv[@]}" <<EOF
 \pset tuples_only on
 
 $([ -n "$user_param" ] && cat <<'USER_PRIVS'
@@ -5917,7 +5917,7 @@ EOF
 }
 
 run_lockchain() {
-    psql -d postgres -P footer=off <<EOF
+    psql -v ON_ERROR_STOP=1 -d postgres -P footer=off <<EOF
 \echo '=========================='
 \echo 'lock chain analysis'
 \echo '=========================='
@@ -5999,7 +5999,7 @@ run_redundant_index() {
         return 2
     fi
     
-psql -d "$db_name" -P footer=off <<EOF
+psql -v ON_ERROR_STOP=1 -d "$db_name" -P footer=off <<EOF
 \echo '===================='
 \echo 'redundant index list'
 \echo '===================='
@@ -7713,6 +7713,10 @@ run_wdr_event_hist() {
         echo "Error: wdr snapshot check query failed" >&2
         return 1
     fi
+    if ! [[ "$snap_cnt" =~ ^[0-9]+$ ]]; then
+        echo "Error: wdr snapshot check query returned '$snap_cnt', expected a number" >&2
+        return 1
+    fi
     if [ "$snap_cnt" -eq 0 ]; then
         echo "Error: no wdr snapshots in window $begin_time ~ $end_time" >&2
         return 1
@@ -7721,6 +7725,10 @@ run_wdr_event_hist() {
     # ---- level 1: event row exists in window ----
     if ! ev_cnt=$(psql -d postgres -tAc "select count(*) from snapshot.snap_global_wait_events e join snapshot.snapshot s on e.snapshot_id = s.snapshot_id where s.start_ts >= '$query_begin'::timestamp and s.start_ts <= '$query_end'::timestamp and lower(e.snap_event) = lower('$event_name')"); then
         echo "Error: wdr event check query failed" >&2
+        return 1
+    fi
+    if ! [[ "$ev_cnt" =~ ^[0-9]+$ ]]; then
+        echo "Error: wdr event check query returned '$ev_cnt', expected a number" >&2
         return 1
     fi
     if [ "$ev_cnt" -eq 0 ]; then
@@ -7780,6 +7788,10 @@ ev as (
 )
 select count(*) from tr join ev on tr.snapshot_id = ev.snapshot_id"); then
         echo "Error: wdr delta check query failed" >&2
+        return 1
+    fi
+    if ! [[ "$delta_cnt" =~ ^[0-9]+$ ]]; then
+        echo "Error: wdr delta check query returned '$delta_cnt', expected a number" >&2
         return 1
     fi
     if [ "$delta_cnt" -eq 0 ]; then
@@ -7874,7 +7886,12 @@ select concat('max avg_wait_ms: ',round((wait_time/waits)/1e3,1),'  @ ',time_ran
 from ev join time_range using(snapshot_id)
 order by wait_time/waits desc limit 1;
 EOF
-    return 0
+    # the report query failing (database unreachable, SQL error) is a failure
+    _vb_rc=$?
+    if [ "$_vb_rc" -ne 0 ]; then
+        echo "Error: the event history report could not be read from the database (see the psql message above)" >&2
+    fi
+    return "$_vb_rc"
 }
 
 
@@ -8145,7 +8162,14 @@ SELECT name,decode(unit,'8kB',concat(setting*8,'kB'),concat(setting,COALESCE(uni
 EOF
     # an empty table with rc=0 cannot be told apart from "no data"; say that
     # nothing matched (2026-12-29 audit)
-    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_settings where lower(name) like '%' || lower('$param') || '%'" 2>/dev/null)" = "0" ]; then
+    # the count query failing (database unreachable) must not read as "has matches"
+    local _vb_cnt _vb_rc
+    _vb_cnt=$(psql -d postgres -tAq -c "select count(*) from pg_settings where lower(name) like '%' || lower('$param') || '%'" 2>&1); _vb_rc=$?
+    if [ "$_vb_rc" -ne 0 ]; then
+        echo "$_vb_cnt" >&2
+        return "$_vb_rc"
+    fi
+    if [ "$_vb_cnt" = "0" ]; then
         echo "(no parameter name contains '$param')" >&2
         return 1
     fi
@@ -8179,7 +8203,14 @@ SELECT n.nspname AS "Schema",c.relname,decode(c.relkind,'r','table','v','view') 
 EOF
     # say so when nothing matched (an empty table with rc=0 cannot be told
     # apart from "no data")
-    if [ "$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where $_st_where" 2>/dev/null)" = "0" ]; then
+    # the count query failing (database unreachable) must not read as "has matches"
+    local _vb_cnt _vb_rc
+    _vb_cnt=$(psql -d postgres -tAq -c "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where $_st_where" 2>&1); _vb_rc=$?
+    if [ "$_vb_rc" -ne 0 ]; then
+        echo "$_vb_cnt" >&2
+        return "$_vb_rc"
+    fi
+    if [ "$_vb_cnt" = "0" ]; then
         echo "(no table or view name contains '$param')" >&2
         return 1
     fi
@@ -11970,6 +12001,11 @@ WHERE a.n_calls > COALESCE(b.n_calls, 0)
 ORDER BY ${order_field} DESC 
 LIMIT ${top_n};
 EOF
+            local _vb_wrc=$?
+            if [ "$_vb_wrc" -ne 0 ]; then
+                echo "Error: the workload report could not be read from the database (see the psql message above)" >&2
+                return "$_vb_wrc"
+            fi
             echo ""
             echo "================================================================================"
             echo "                           END OF WORKLOAD REPORT"
@@ -51442,6 +51478,20 @@ _vb_check_window() {
         return 2
     fi
     return 0
+}
+
+# psql exits with 2 when it cannot connect and with 3 when a script stops on
+# an SQL error (ON_ERROR_STOP). For this tool both are data errors (rc 1): the
+# command dispatch prints the help for every exit status but 0 and 1, so
+# without this a database that is down looked like a usage error.
+# (Embedded Python and scripts shipped to another host call the real psql.)
+psql() {
+    command psql "$@"
+    local _rc=$?
+    case $_rc in
+        2|3) return 1 ;;
+        *)   return $_rc ;;
+    esac
 }
 
 _vb_arg_gate_max() {
