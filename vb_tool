@@ -40790,6 +40790,10 @@ def loadprofile_wal_pw_rows(win, duration):
                               ("WAL blocks written", "file_redo_iostat", "phyblkwrt"),
                               ("WAL write time (ms)", "file_redo_iostat", "writetim")):
         b, e = _sum("begin", table, col), _sum("end", table, col)
+        # the engine counts writetim in microseconds (xlog.cpp adds
+        # INSTR_TIME_GET_MICROSEC per WAL write); the row is labelled in ms
+        if col == "writetim":
+            b, e = b / 1000.0, e / 1000.0
         ok = io_ok and ((col != "writetim") or tim_ok)
         rows.append((label, b, e, e - b, ((e - b) / duration) if duration else 0.0, ok, False, False))
     # pagewriter: Begin/End stay RAW PAGE COUNTS (user 2026-09-15: keep the
@@ -47121,7 +47125,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         elif _by1:
             _cell = _celln = fmt_bytes
         else:
-            _cell, _celln = fmt_int, fmt_num
+            # per second with fmt_rate like the single-window report: fmt_num
+            # would print a sub-1 rate (e.g. 0.42 ms of WAL write time per
+            # second) as 0
+            _cell, _celln = fmt_int, fmt_rate
         parts.append('<tr><td>%s</td><td class="n">%s</td><td class="n">%s</td><td class="n">%s</td>'
                      '<td class="n">%s</td><td class="n">%s</td></tr>' % (
                          esc(_lbl), _cell(_d1), _cell(_d2), _cell(_d2 - _d1),
