@@ -44273,15 +44273,30 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                     return f[3], (f[4] if len(f) >= 5 else "-")
         return None
     def _fdcnt(phase):
-        tot, seen = 0, False
+        # only the five disjoint top rows (reg, pipe, socket, dev, other) add
+        # up to the open fd count: every directory row is already contained in
+        # its parent row and in "reg". Same rule as the "fd Total" row of the
+        # DB Process section.
+        m = {}
         for ln in win["os"].get((phase, "db_fd_types"), "").splitlines():
             f = ln.split("|")
             if len(f) == 3:
                 try:
-                    tot += int(f[1]) + int(f[2]); seen = True
+                    m[f[0]] = (int(f[1]), int(f[2]))
                 except ValueError:
                     pass
-        return tot if seen else None
+        if not m:
+            return None
+        if "device" in m:          # class name of snapshots taken before the rename
+            m["dev"] = m.pop("device")
+        top = ("reg", "pipe", "socket", "dev", "other")
+        tot = 0
+        for k in top:
+            if k in m:
+                tot += m[k][0] + m[k][1]
+            elif k == "reg":       # snapshots without the collector's reg row: there the other rows are disjoint classes
+                tot += sum(v[0] + v[1] for kk, v in m.items() if kk not in top)
+        return tot
     def _nnum(v):
         return fmt_int(int(v)) if str(v).isdigit() else esc(str(v))
     _nb, _ne = _nofile("begin"), _nofile("end")
