@@ -51446,10 +51446,64 @@ vb_tool_completion_install() {
     fi
     rc_file="$HOME/.bashrc"
     touch "$rc_file" 2>/dev/null
-    if ! grep -qF "source <($self completion)" "$rc_file" 2>/dev/null; then
-        printf '\n# vb_tool TAB completion (vb_tool completion --install)\nsource <(%s completion)\n' "$self" >> "$rc_file"
-        did="${did}  [user]   $rc_file (guaranteed fallback)
+    # The installer keeps ONE block of its own in ~/.bashrc, pointing at the copy
+    # it is run from. A block is the marker comment followed by its source line.
+    # Only the path of the running copy was compared, so a second copy of the
+    # tool appended a second line and every shell ran "vb_tool completion" once
+    # more per copy.
+    local marker="# vb_tool TAB completion (vb_tool completion --install)"
+    local block_paths own=0 from moved removed removed_list dropped new_rc
+    block_paths=$(LC_ALL=C MARKER="$marker" awk '
+        prev == ENVIRON["MARKER"] && $0 ~ /^source <\(.* completion\)$/ {
+            p = $0; sub(/^source <\(/, "", p); sub(/ completion\)$/, "", p); print p
+        }
+        { prev = $0 }' "$rc_file" 2>/dev/null)
+    grep -qF "source <($self completion)" "$rc_file" 2>/dev/null && own=1
+    if [ "$own" = 0 ] && [ -z "$block_paths" ]; then
+        printf '\n%s\nsource <(%s completion)\n' "$marker" "$self" >> "$rc_file" \
+            && did="${did}  [user]   $rc_file (guaranteed fallback)
 "
+    elif [ -n "$block_paths" ] && printf '%s\n' "$block_paths" | grep -qvxF -- "$self"; then
+        # A block points at another copy. If this copy is not registered yet, the
+        # first such block now points at this copy. Blocks left over are removed
+        # with their comment line and the blank line before it.
+        moved=$((1 - own))
+        removed=$(printf '%s\n' "$block_paths" | grep -vxF -- "$self")
+        from=${removed%%$'\n'*}
+        [ "$moved" = 1 ] && removed=$(printf '%s\n' "$removed" | tail -n +2)
+        dropped=$(printf '%s\n' "$removed" | grep -c .)
+        removed_list=$(printf '%s\n' "$removed" | tr '\n' ' ')
+        if [ ! -w "$rc_file" ]; then
+            echo "Warning: $rc_file registers the completion of another copy ($from) and is not writable" >&2
+        else
+            new_rc=$(mktemp "${TMPDIR:-/tmp}/vb_tool_bashrc.XXXXXX" 2>/dev/null)
+            if [ -n "$new_rc" ] && LC_ALL=C MARKER="$marker" SELF="$self" OWN="$own" awk '
+                { line[NR] = $0 }
+                END {
+                    for (i = 1; i <= NR; i++) {
+                        if (line[i] == ENVIRON["MARKER"] && i < NR && line[i + 1] ~ /^source <\(.* completion\)$/) {
+                            p = line[i + 1]; sub(/^source <\(/, "", p); sub(/ completion\)$/, "", p)
+                            if (p == ENVIRON["SELF"]) { out[++n] = line[i]; out[++n] = line[i + 1] }
+                            else if (ENVIRON["OWN"] + 0 == 0 && !moved) {
+                                out[++n] = line[i]; out[++n] = "source <(" ENVIRON["SELF"] " completion)"; moved = 1
+                            }
+                            else if (n > 0 && out[n] == "") { n-- }
+                            i++
+                            continue
+                        }
+                        out[++n] = line[i]
+                    }
+                    for (i = 1; i <= n; i++) print out[i]
+                }' "$rc_file" > "$new_rc" 2>/dev/null && cat "$new_rc" > "$rc_file"; then
+                [ "$moved" = 1 ] && did="${did}  [user]   $rc_file (completion line moved from $from to this copy)
+"
+                [ "$dropped" -gt 0 ] && did="${did}  [user]   $rc_file (completion lines of other copies removed: ${removed_list% })
+"
+            else
+                echo "Warning: $rc_file still registers the completion of another copy ($from); it could not be rewritten" >&2
+            fi
+            rm -f "$new_rc"
+        fi
     fi
     if [ -z "$did" ]; then
         echo "Error: nothing could be installed (no writable location)" >&2
