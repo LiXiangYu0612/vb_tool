@@ -216,6 +216,14 @@ completion_help() {
     echo "Description: print the bash completion script; --install adds it to ~/.bashrc"
 }
 
+bash_help() {
+    echo "Usage: vb_tool bash"
+    echo "Description: one-shot TAB-completion install, the same as 'vb_tool completion --install';"
+    echo "             takes no argument."
+    echo "             As root it also installs system-wide (/etc/profile.d/vb_tool_completion.sh,"
+    echo "             /usr/local/bin/vb_tool)."
+}
+
 collect_log_help() {
     echo "Usage: vb_tool collect_log [-b <begin_time>] [-e <end_time>] [-n <max_xlog>] [-u <db_user>] [-g] [-z <backup_path>]"
     echo "Description: collect logs for cluster or single node"
@@ -51153,6 +51161,7 @@ _vb_arg_gate_max() {
         sp|st|sqlstat)                                                       echo 1 ;;
         list)                                                                  echo 0 ;;
         completion)                                                            echo 1 ;;
+        bash)                                                                  echo 0 ;;   # takes nothing: the install itself
         slow|tps)                                                             echo -1 ;;  # parse their own -b/-e(/-n) strictly
         se)                                                                   echo 2 ;;
         as)                                                                   echo 1 ;;
