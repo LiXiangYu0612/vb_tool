@@ -37904,6 +37904,9 @@ printf '           %-14s %-22s %-8.8s %-9s %.62s\n' "-" "-" "-" "-" "-"
                               # ★全部走 awk 浮点 (2026-11-17 三轮复核): 旧 bash 整数式先截断再
                               #   乘 —— delta=1 块/15s ⇒ (1*1000/15000)=0 ⇒ ×8192 还是 0, 帧上
                               #   印 0B/0 次, 真值 546B/s。计数列四舍五入, 字节列先乘后取整。
+                              # w is the window in milliseconds, so a per-second rate is delta*1000/w.
+                              # Blocks (logical and physical reads, flushed pages) become bytes with
+                              # x8192; temp_bytes and the WAL location difference are bytes already.
                               read -r _qps _cm _rb _dl _lg _ph _rd _tp _pw <<< "$(awk -v w="$ist_w" \
                                   -v dq=$((i_nc - prev_nc)) -v dc=$((i_xc - prev_xc)) \
                                   -v dr=$((i_xr - prev_xr)) -v ddl=$((i_dl - prev_dl)) \
@@ -37912,7 +37915,7 @@ printf '           %-14s %-22s %-8.8s %-9s %.62s\n' "-" "-" "-" "-" "-"
                                   -v dpw=$((i_pw - prev_pw)) 'BEGIN{
                                   printf "%.0f %.0f %.0f %.0f %d %d %d %d %d",
                                       dq*1000/w, dc*1000/w, dr*1000/w, ddl*1000/w,
-                                      dg*8000.0/w*1.024, dp*8000.0/w*1.024, dlsn*1000/w, dtp*8000.0/w*1.024, dpw*8000.0/w*1.024 }')"
+                                      dg*8192000.0/w, dp*8192000.0/w, dlsn*1000/w, dtp*1000/w, dpw*8192000.0/w }')"
                               # pagewrite: pagewriter 累计刷页数的间隔增量,再 ×8192 转字节
                               # (与 logical/physical 同口径;也即 AWR join 里的 pages × BLCKSZ 8K)
                               # deadlocks/s (user's call 2026-09-28): plain counter delta,
