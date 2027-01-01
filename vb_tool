@@ -45240,11 +45240,13 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         _hi = VM_HI.get(key)
         parts.append('<tr><td>%s</td><td class="n">%s</td><td class="n%s">%s</td></tr>'
                      % (esc(label), fmt_num(_v * dur_os),
-                        thr_cell_cls(_v, *_hi) if _hi else "", fmt_num(_v)))
-    vmrow("Page In (pgpgin)", "pgpgin")
-    vmrow("Page Out (pgpgout)", "pgpgout")
-    vmrow("Swap In (pswpin)", "pswpin")
-    vmrow("Swap Out (pswpout)", "pswpout")
+                        thr_cell_cls(_v, *_hi) if _hi else "", fmt_rate(_v)))
+    # pgpgin / pgpgout are kilobytes in /proc/vmstat (the kernel divides the
+    # sector counts by 2 there); the swap and fault counters are plain counts
+    vmrow("Page In (pgpgin, KB)", "pgpgin")
+    vmrow("Page Out (pgpgout, KB)", "pgpgout")
+    vmrow("Swap In (pswpin, pages)", "pswpin")
+    vmrow("Swap Out (pswpout, pages)", "pswpout")
     vmrow("Minor Fault (pgfault)", "pgfault")
     vmrow("Major Fault (pgmajfault)", "pgmajfault")
     parts.append('</table>')
@@ -46885,15 +46887,17 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     vm1 = osd1.get("vm", {}); vm2 = osd2.get("vm", {})
     parts.append('<table class="t"><tr><th>Metric</th><th class="n">P1 /s</th>'
                  '<th class="n">P2 /s</th><th class="n">Delta /s</th></tr>')
-    for lbl, key in [("page in (pgpgin)", "pgpgin"), ("page out (pgpgout)", "pgpgout"),
-                     ("swap in (pswpin)", "pswpin"), ("swap out (pswpout)", "pswpout"),
+    # pgpgin / pgpgout are kilobytes in /proc/vmstat (the kernel divides the
+    # sector counts by 2 there); the swap and fault counters are plain counts
+    for lbl, key in [("page in (pgpgin, KB)", "pgpgin"), ("page out (pgpgout, KB)", "pgpgout"),
+                     ("swap in (pswpin, pages)", "pswpin"), ("swap out (pswpout, pages)", "pswpout"),
                      ("minor fault (pgfault)", "pgfault"), ("major fault (pgmajfault)", "pgmajfault")]:
         v1 = vm1.get(key, 0.0); v2 = vm2.get(key, 0.0)
         _hi = VM_HI.get(key)
         parts.append('<tr><td>%s</td><td class="n%s">%s</td><td class="n%s">%s</td>'
                      '<td class="n">%s</td></tr>' % (esc(lbl),
-                        thr_cell_cls(v1, *_hi) if _hi else "", fmt_num(v1),
-                        thr_cell_cls(v2, *_hi) if _hi else "", fmt_num(v2), fmt_num(v2 - v1)))
+                        thr_cell_cls(v1, *_hi) if _hi else "", fmt_rate(v1),
+                        thr_cell_cls(v2, *_hi) if _hi else "", fmt_rate(v2), fmt_rate(v2 - v1)))
     parts.append('</table>')
     sub("Disk I/O per device")
     _d1 = {d["name"]: d for d in osd1.get("disks", [])}
