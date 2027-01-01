@@ -12720,8 +12720,13 @@ run_collect_log_param() {
         # GNU tac reverses each file separately keeping file order: main config
         # must come FIRST so its (reversed) definitions are found before base.conf
         param_value=$(tac "$pgdata_dir/postgresql.conf" "$pgdata_dir/postgresql.base.conf" 2>/dev/null | \
-                      grep -E "^[[:space:]]*$param_name" | head -n 1 | \
-                      sed -E "s/^[[:space:]]*$param_name[[:space:]]*=[[:space:]]*['\"]?([^'\"]*)['\"?].*/\1/")
+                      # the name ends at "=" (archive_mode must not pick archive_mode_detail);
+                      # a quoted value keeps a "#" inside the quotes, an unquoted one ends
+                      # at "#" or at the end of the line
+                      grep -E "^[[:space:]]*${param_name}[[:space:]]*=" | head -n 1 | \
+                      sed -E -e "s/^[[:space:]]*${param_name}[[:space:]]*=[[:space:]]*(['\"])(.*)\1[[:space:]]*(#.*)?\$/\2/" -e t \
+                            -e "s/^[[:space:]]*${param_name}[[:space:]]*=[[:space:]]*//" \
+                            -e "s/^#.*\$//" -e "s/[[:space:]]+#.*\$//" -e "s/[[:space:]]+\$//")
     fi
 
     # 3. Path Resolution Logic (Append PGDATA if the value is a relative directory/file path)
