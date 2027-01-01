@@ -368,7 +368,7 @@ kill_help() {
     echo "    -i ip           Filter by client IP"
     echo "    -p pid          Filter by session ID"
     echo "    -q sqlid        Filter by unique SQL ID"
-    echo "    -s state        Filter by session state (a|i|iit|iita, full name, or prefix)"
+    echo "    -s state        Filter by session state (a|i|iit|iita, or a full state name; exact match)"
     echo "    -t interval(s)  Filter transactions running longer than interval(seconds)"
     echo "    -u name         Filter by username"
     echo ""
@@ -9261,12 +9261,12 @@ run_kill_sessions() {
              i)    SF="idle" ;;
              iit)  SF="idle in transaction" ;;
              iita) SF="idle in transaction (aborted)" ;;
-             *)    SF="$OPTARG" ;;   # full name or prefix
+             *)    SF="$OPTARG" ;;   # a full state name (exact match, see below)
            esac
            if [ "$SF" = "$OPTARG" ]; then
-             # user-supplied string: exact OR prefix match ("id" hits all idle* states)
+             # user-supplied state name: exact match only. "idle" is a full name that is also the prefix of "idle in transaction"; killing those sessions as well is not what "-s idle" asks for
              _sfs=$(_sq "$SF")
-             CONDITIONS+=("(state = ''$_sfs'' or state like ''$_sfs%'') and datname not in (''postgres'',''vastbase'',''panweidb'')")
+             CONDITIONS+=("state = ''$_sfs'' and datname not in (''postgres'',''vastbase'',''panweidb'')")
            else
              # known abbreviation: exact match only ("i" is pure idle, NOT idle-in-transaction)
              CONDITIONS+=("state = ''$(_sq "$SF")'' and datname not in (''postgres'',''vastbase'',''panweidb'')")
@@ -11209,13 +11209,17 @@ run_workload() {
         case "$1" in
             -n)
                 [ $# -lt 2 ] && { echo "Error: -n requires a value" >&2; return 2; }
-                case "$2" in ''|*[!0-9]*)
+                case "$2" in ''|*[!0-9]*|0)
                     echo "Error: -n expects a positive integer, got '$2'" >&2; return 2;; esac
                 top_n="$2"
                 shift 2
                 ;;
             -o)
                 [ $# -lt 2 ] && { echo "Error: -o requires a value" >&2; return 2; }
+                case "$2" in
+                    dbtime|DBTIME|total_dbtime|cpu|CPU|total_cputime|io|IO|total_iotime) ;;
+                    *) echo "Error: -o expects dbtime | cpu | io, got '$2'" >&2; return 2;;
+                esac
                 order_by="$2"
                 shift 2
                 ;;
@@ -11312,7 +11316,8 @@ EOF
                     total_time_sql="CONCAT(ROUND((a.cpu_time - COALESCE(b.cpu_time, 0)) / 1e3), '(', ROUND(100*(a.cpu_time - COALESCE(b.cpu_time, 0)) / 1e3 / NULLIF(c.total_cputime, 0), 2), '%)') AS total_cputime"
                     total_time_label="total_cputime"
                     ;;
-                dbtime|DBTIME|total_dbtime|*)
+                dbtime|DBTIME|total_dbtime)
+                    # anything else was rejected when -o was read
                     order_field="(a.db_time - COALESCE(b.db_time, 0))"
                     total_time_sql="CONCAT(ROUND((a.db_time - COALESCE(b.db_time, 0)) / 1e3), '(', ROUND(100*(a.db_time - COALESCE(b.db_time, 0)) / 1e3 / NULLIF(c.total_dbtime, 0), 2), '%)') AS total_dbtime"
                     total_time_label="total_dbtime"
@@ -49065,9 +49070,11 @@ def main():
         elif a == "-n" and i + 1 < len(argv):
             try:
                 top_n = int(argv[i + 1])
-                n_given = True
             except ValueError:
                 sys.stderr.write("Error: -n expects an integer, got %r\n" % argv[i + 1]); return 2
+            if top_n <= 0:
+                sys.stderr.write("Error: -n expects a positive integer, got %d\n" % top_n); return 2
+            n_given = True
             i += 2
         elif a == "--text" and i + 1 < len(argv):
             text_section = argv[i + 1]; i += 2
@@ -51168,7 +51175,14 @@ _awr_text_report() {
             end)   [ $# -lt 2 ] && { echo "Error: 'end' requires a snap_id" >&2; return 2; }
                    end_id="$2"; shift 2;;
             -h|--help) awr_help; return 0;;
-            *)     pass+=("$1"); shift;;
+            # options that take a value: the value is the only bare word allowed
+            -o|-m|-n|-E|--event|-d|--db|-s|--schema|-t|--table|--sql-id)
+                   [ $# -lt 2 ] && { echo "Error: option '$1' requires a value" >&2; return 2; }
+                   pass+=("$1" "$2"); shift 2;;
+            -*)    pass+=("$1"); shift;;     # the text command reports unknown options
+            *)     # a bare word used to be dropped silently, so a forgotten option letter
+                   # ("awr topsql ... cpu") quietly changed the report
+                   echo "Error: unexpected argument '$1' (vb_tool awr $section [options] begin <snap_id> end <snap_id>)" >&2; return 2;;
         esac
     done
     if [ -z "$begin_id" ] || [ -z "$end_id" ]; then
@@ -52270,14 +52284,23 @@ fi
             fi
             if [[ $# -lt 2 ]]; then
                 sqltext_help
-                exit 1
+                exit 2
+            fi
+            if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                echo "Error: sqltext expects a numeric unique_query_id, got '$2'" >&2
+                sqltext_help
+                exit 2
+            fi
+            if [[ $# -gt 2 ]]; then
+                echo "Error: unexpected argument(s) '${*:3}' (sqltext takes exactly one unique_query_id)" >&2
+                exit 2
             fi
             run_sqltext "$2"
 rc=$?
 if [ "$rc" -ne 0 ]; then
-    # data errors already self-describe; only full help on rc>=2
+    # data errors already self-describe; only a full help on rc>=2
     if [ "$rc" -ne 1 ]; then
-        echo "not found unique_id: $2" >&2
+        echo "Error: sqltext failed for unique_query_id $2 (see the message above)" >&2
     fi
     exit "$rc"
 fi
