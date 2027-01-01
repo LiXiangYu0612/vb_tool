@@ -45918,6 +45918,13 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
 
     shown_sql = {}   # uid -> statement row (collected for the SQL Text section)
 
+    # said once for the whole section, before the tables
+    _rb_sql = sum(1 for d in ST.values()
+                  if any(d.get(c, 0.0) < 0 for c in ("n_calls", "db_time", "cpu_time", "data_io_time", "n_blocks_fetched")))
+    if _rb_sql:
+        note("SQL statements with a negative window delta (a counter rolled back inside the window): %d. "
+             "Those cells print '-' and are left out of the %%Total base." % _rb_sql)
+
     def sql_block(label, order_col, dim_header, dim_fmt, dim_mode, pct_base,
                   ms_cols=("plan", "sort", "hash")):
         # dim_mode: total_pe = dim total + per-exec; total_only = dim total; none = Executions is dim
@@ -45925,6 +45932,13 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         # dims pass ("sort","hash") -- sort/hash time IS that dimension's own
         # cost, plan_time is the noise there (user 2026-10-15)
         sub(label)
+        # % base = the cells this table renders as numbers: a negative delta
+        # (counter rollback) prints '-' and must not shrink the base -- with the
+        # raw sum every healthy row showed 0.00% once the negatives outweighed
+        # the positives
+        if any(d.get(order_col, 0.0) < 0 for d in ST.values()):
+            pct_base = sum(d.get(order_col, 0.0) for d in ST.values()
+                           if d.get(order_col, 0.0) >= 0)
         keys = sorted(ST.keys(), key=lambda k: ST[k].get(order_col, 0.0), reverse=True)[:top_n]
         hdr = ['<th>#</th>', '<th>SQL Id</th>', '<th>User</th>', '<th class="n">Executions</th>']
         if dim_mode in ("total_pe", "total_only"):
@@ -47185,8 +47199,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     shown_sql = {}
     def sql_block_diff(label, order_col, dim_header, dim_fmt):
         sub(label)
-        _sum1 = sum(d.get(order_col, 0.0) for d in ST1.values())
-        _sum2 = sum(d.get(order_col, 0.0) for d in ST2.values())
+        # negative deltas print '-' and are left out of the base (the single-window
+        # sql_block rule); the raw sum turned every healthy row's %T into 0.0%
+        _sum1 = sum(d.get(order_col, 0.0) for d in ST1.values() if d.get(order_col, 0.0) >= 0)
+        _sum2 = sum(d.get(order_col, 0.0) for d in ST2.values() if d.get(order_col, 0.0) >= 0)
         keys = sorted(set(ST1) | set(ST2),
                       key=lambda k: max(ST1.get(k, {}).get(order_col, 0.0), ST2.get(k, {}).get(order_col, 0.0)),
                       reverse=True)[:top_n]
@@ -47271,7 +47287,7 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     if any(d.get(c, 0.0) < 0 for d in list(ST1.values()) + list(ST2.values())
            for c in ("n_calls", "db_time", "cpu_time", "data_io_time", "physical_reads")):
         note("some SQL counters fell between snapshots (stats reset in a window): "
-             "'-' marks the affected rows/columns")
+             "'-' marks the affected rows/columns, which are left out of the %T base")
     sql_block_diff("SQL ordered by DB Time", "db_time", "DB Time (ms)", ms_of_g)
     sql_block_diff("SQL ordered by CPU Time", "cpu_time", "CPU Time (ms)", ms_of_g)
     sql_block_diff("SQL ordered by IO Time", "data_io_time", "IO Time (ms)", ms_of_g)
