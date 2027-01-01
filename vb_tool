@@ -12181,7 +12181,7 @@ run_collect_log_self() {
         fi
         echo "[SUCCESS] Logs collected to \"/tmp/${logname}.tar.gz\" . Size: $(du -sh "/tmp/${logname}.tar.gz" | cut -f1)"
     else
-        echo "[ERROR] Logs collection failed"
+        echo "[ERROR] Logs collection failed; raw files kept at $output_dir"
         exit 1
     fi
 }
@@ -12473,10 +12473,12 @@ $(declare -f run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_
     # observed on a 3-node cluster stopping right after run_dead_tups.
     # Robust: stream it into a remote temp FILE, run the file, clean up.
     if [ "$node" == "$local_hostname" ]; then
-        status=$(eval "$remote_cmd")
+        # the script's own messages (online/offline, WARN lines, progress) are shown
+        # as they come; stdout is still captured for the BUNDLE_READY test below
+        status=$(eval "$remote_cmd" 2>&1 | tee /dev/stderr)
     else
         status=$(printf '%s\n' "$remote_cmd" | ssh "$node" \
-            'cat > /tmp/vb_cl_$$.sh && bash /tmp/vb_cl_$$.sh; _rc=$?; rm -f /tmp/vb_cl_$$.sh; exit $_rc')
+            'cat > /tmp/vb_cl_$$.sh && bash /tmp/vb_cl_$$.sh; _rc=$?; rm -f /tmp/vb_cl_$$.sh; exit $_rc' 2>&1 | tee /dev/stderr)
     fi
     
     # Retrieval
@@ -12485,21 +12487,28 @@ $(declare -f run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_
         if [[ "$node" != "$local_hostname" && "$node" != "localhost" ]]; then
             # pull the node subtree as an UNCOMPRESSED tar stream (ssh -C compresses
             # only in transit); the outermost bundle tar stays the only packaging
-            ssh -C "$node" "cd '$output_dir' && tar -cf - '$node'" | tar -xf - -C "$output_dir" 2>/dev/null
-            if [ -n "$(ls -A "$output_dir/$node" 2>/dev/null)" ]; then
+            # a stream cut short (network, ssh failure) leaves a partial copy
+            # behind: that is a failure, and the remote originals must stay
+            ssh -C "$node" "cd '$output_dir' && tar -cf - '$node'" | tar -xf - -C "$output_dir"
+            _tr_rc=("${PIPESTATUS[@]}")
+            if [ "${_tr_rc[0]}" -eq 0 ] && [ "${_tr_rc[1]}" -eq 0 ] && [ -n "$(ls -A "$output_dir/$node" 2>/dev/null)" ]; then
                 # ★远程函数库文件由远程脚本自己的 trap EXIT 清理, 这里只清采集目录
                 ssh "$node" "rm -rf $output_dir" >/dev/null 2>&1
                 echo "[INFO ] Transfer and clean up node [$node] info finished..."
+                return 0
             else
                 echo -e "\n[ERROR] Node [$node] transfer failed; raw files kept on remote at $output_dir"
+                return 1
             fi
             echo "--------------------------------------------------------------"
 		else
 		   # ★只删自己 pid 的函数库文件, 禁通配(会误删并发实例的)
 		   rm -f "/tmp/vb_funcs_$$.sh"
+            return 0
         fi
     else
         echo -e "\n[ERROR] Node [$node] collection failed or interrupted."
+        return 1
     fi
 }
 
