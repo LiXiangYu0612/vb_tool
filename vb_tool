@@ -12838,14 +12838,25 @@ run_sqltext() {
 
     # pre-filter by content: zgrep for .gz, grep for plain (grep treats gz as binary and misses)
     local grep_hits=""
-    local _lf _hits_tmp
+    local _lf _hits_tmp _hits _rc
     _hits_tmp=$(mktemp /tmp/vb_tool_sqlhc_hits.XXXXXX)
     while IFS= read -r _lf; do
         [[ -z "$_lf" ]] && continue
+        # rc 2 means grep/zgrep itself failed (a damaged .gz, an unreadable file):
+        # say so, otherwise such a file is indistinguishable from one without the id
         case "$_lf" in
-            *.gz) zgrep -l "$unique_id" "$_lf" 2>/dev/null ;;
-            *)    grep  -l "$unique_id" "$_lf" 2>/dev/null ;;
+            *.gz) _hits=$(zgrep -l "$unique_id" "$_lf" 2>&1); _rc=$? ;;
+            *)    _hits=$(grep  -l "$unique_id" "$_lf" 2>&1); _rc=$? ;;
         esac
+        # the file name on the output means the id is in the file, even when the
+        # tool also reported damage; rc > 1 alone only means it could not be
+        # searched to the end
+        if printf '%s\n' "$_hits" | grep -Fxq -- "$_lf"; then
+            echo "$_lf"
+        fi
+        if [ "$_rc" -gt 1 ]; then
+            echo "Warning: $_lf could not be searched completely: $(printf '%s\n' "$_hits" | grep -vFx -- "$_lf" | grep -v '^ *$' | tail -n 1 | cut -c1-160)" >&2
+        fi
     done <<< "$logfiles" | sort -u > "$_hits_tmp"
     grep_hits=$(cat "$_hits_tmp")
     rm -f "$_hits_tmp"
@@ -12864,6 +12875,7 @@ import re
 import unicodedata
 import subprocess
 import os
+import zlib
 
 unique_id = sys.argv[1]
 logfiles = os.environ.get('SQLHC_LOGFILES', '').strip().splitlines()
@@ -13359,6 +13371,22 @@ _READ_LOG_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2GB guard, same as analyze v2
 _READ_LOG_BACK  = 10001                       # lines kept before the hit (the look-back scans <=10000)
 _READ_LOG_AHEAD = 20000                       # lines kept after the hit
 
+def _tolerant_lines(fh, path):
+    """Lines of a log file. A .gz cut short or damaged yields what was read
+    before the error and says so, instead of failing the whole search."""
+    n = 0
+    try:
+        while True:
+            try:
+                bl = next(fh)
+            except StopIteration:
+                return
+            n += 1
+            yield bl
+    except (EOFError, zlib.error) as ex:
+        print("WARNING: %s is truncated or damaged after %d line(s) (%s: %s); the rest of the file is not searched"
+              % (path, n, type(ex).__name__, ex), file=sys.stderr)
+
 def read_log_lines(path, needle):
     """Return ONLY a bounded slice around the FIRST line of `path` that contains
     `needle`: the `_READ_LOG_BACK` lines before it, that line, and the
@@ -13401,7 +13429,7 @@ def read_log_lines(path, needle):
     hit_line = None
     tail = []
     with opener(path, 'rb') as fh:
-        for bl in fh:
+        for bl in _tolerant_lines(fh, path):
             total += len(bl)
             if total >= _READ_LOG_MAX_BYTES:
                 print("Error: %s is too large (>= %d bytes); truncate or split it first"
@@ -13421,10 +13449,13 @@ def read_log_lines(path, needle):
         return []
     return list(win) + [hit_line] + tail
 
+_seen_duration_only = 0
 for logfile in logfiles:
     try:
         lines = read_log_lines(logfile, unique_id)
-    except Exception:
+    except Exception as ex:
+        # a file that cannot be read must not vanish behind "not found"
+        print(f"WARNING: cannot read {logfile}: {type(ex).__name__}: {ex}", file=sys.stderr)
         continue
 
     n = len(lines)
@@ -13445,7 +13476,8 @@ for logfile in logfiles:
                     j += 1
                     while j < n and not header_re.match(lines[j]):
                         if not detail_re.search(lines[j]):
-                            detail_text += lines[j]
+                            # a value that continues on the next line: join with a space, never glue
+                            detail_text += ' ' + lines[j]
                         j += 1
                     break
                 if header_re.match(ln):
@@ -13501,14 +13533,24 @@ for logfile in logfiles:
                     break
             if full_sql:
                 print_sql_text(db_name, user_name, full_sql, None, _line_schema(line))
+            else:
+                _seen_duration_only += 1
 
-print(f"not found unique_id: {unique_id}", file=sys.stderr)
+if _seen_duration_only:
+    # the id IS in the log (the file was found by content, and duration lines
+    # carry the id); what is missing is the statement text before those lines
+    print(f"unique_id {unique_id}: {_seen_duration_only} duration line(s) found, but no statement text: "
+          f"the statement line of the same session does not precede them in the scanned lines "
+          f"(statement logging not written, lines in another file, or the session id differs)",
+          file=sys.stderr)
+else:
+    print(f"not found unique_id: {unique_id}", file=sys.stderr)
 sys.exit(1)
 PYEOF
 
     local py_exit=$?
     if [[ $py_exit -ne 0 ]]; then
-        echo "Error: failed to parse log for unique_id=${unique_id}" >&2
+        echo "Error: no SQL text could be extracted for unique_id=${unique_id} (see the message above)" >&2
         return 1
     fi
 }
@@ -31127,14 +31169,25 @@ sys.stdout.write("\n".join(out) + ("\n" if out else ""))
 
     # pre-filter by content: zgrep for .gz, grep for plain (grep treats gz as binary and misses)
     local grep_hits=""
-    local _lf _hits_tmp
+    local _lf _hits_tmp _hits _rc
     _hits_tmp=$(mktemp /tmp/vb_tool_sqlhc_hits.XXXXXX)
     while IFS= read -r _lf; do
         [[ -z "$_lf" ]] && continue
+        # rc 2 means grep/zgrep itself failed (a damaged .gz, an unreadable file):
+        # say so, otherwise such a file is indistinguishable from one without the id
         case "$_lf" in
-            *.gz) zgrep -l "$unique_id" "$_lf" 2>/dev/null ;;
-            *)    grep  -l "$unique_id" "$_lf" 2>/dev/null ;;
+            *.gz) _hits=$(zgrep -l "$unique_id" "$_lf" 2>&1); _rc=$? ;;
+            *)    _hits=$(grep  -l "$unique_id" "$_lf" 2>&1); _rc=$? ;;
         esac
+        # the file name on the output means the id is in the file, even when the
+        # tool also reported damage; rc > 1 alone only means it could not be
+        # searched to the end
+        if printf '%s\n' "$_hits" | grep -Fxq -- "$_lf"; then
+            echo "$_lf"
+        fi
+        if [ "$_rc" -gt 1 ]; then
+            echo "Warning: $_lf could not be searched completely: $(printf '%s\n' "$_hits" | grep -vFx -- "$_lf" | grep -v '^ *$' | tail -n 1 | cut -c1-160)" >&2
+        fi
     done <<< "$logfiles" | sort -u > "$_hits_tmp"
     grep_hits=$(cat "$_hits_tmp")
     rm -f "$_hits_tmp"
@@ -31154,6 +31207,7 @@ import re
 import unicodedata
 import subprocess
 import os
+import zlib
 import json
 
 unique_id = sys.argv[1]
@@ -31840,6 +31894,22 @@ detail_re    = re.compile(r'DETAIL:\s+parameters:\s+(.+)$',       re.IGNORECASE)
 _READ_LOG_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2GB guard, same as analyze v2
 _READ_LOG_BACK  = 10001                       # lines kept before the hit (the look-back scans <=10000)
 _READ_LOG_AHEAD = 20000                       # lines kept after the hit
+def _tolerant_lines(fh, path):
+    """Lines of a log file. A .gz cut short or damaged yields what was read
+    before the error and says so, instead of failing the whole search."""
+    n = 0
+    try:
+        while True:
+            try:
+                bl = next(fh)
+            except StopIteration:
+                return
+            n += 1
+            yield bl
+    except (EOFError, zlib.error) as ex:
+        print("WARNING: %s is truncated or damaged after %d line(s) (%s: %s); the rest of the file is not searched"
+              % (path, n, type(ex).__name__, ex), file=sys.stderr)
+
 def read_log_lines(path, needle):
     """Return ONLY a bounded slice around the FIRST line of `path` that contains
     `needle`: the `_READ_LOG_BACK` lines before it, that line, and the
@@ -31882,7 +31952,7 @@ def read_log_lines(path, needle):
     hit_line = None
     tail = []
     with opener(path, 'rb') as fh:
-        for bl in fh:
+        for bl in _tolerant_lines(fh, path):
             total += len(bl)
             if total >= _READ_LOG_MAX_BYTES:
                 print("Error: %s is too large (>= %d bytes); truncate or split it first"
@@ -31902,10 +31972,13 @@ def read_log_lines(path, needle):
         return []
     return list(win) + [hit_line] + tail
 
+_seen_duration_only = 0
 for logfile in logfiles:
     try:
         lines = read_log_lines(logfile, unique_id)
-    except Exception:
+    except Exception as ex:
+        # a file that cannot be read must not vanish behind "not found"
+        print(f"WARNING: cannot read {logfile}: {type(ex).__name__}: {ex}", file=sys.stderr)
         continue
 
     n = len(lines)
@@ -31927,7 +32000,8 @@ for logfile in logfiles:
                     j += 1
                     while j < n and not header_re.match(lines[j]):
                         if not detail_re.search(lines[j]):
-                            detail_text += lines[j]
+                            # a value that continues on the next line: join with a space, never glue
+                            detail_text += ' ' + lines[j]
                         j += 1
                     break
                 if header_re.match(ln):
@@ -32002,15 +32076,25 @@ for logfile in logfiles:
 
             if full_sql:
                 print_result(db_name, user_name, full_sql, None, duration_ms, queryid)
+            else:
+                _seen_duration_only += 1
 
-print(f"not found unique_id: {unique_id}", file=sys.stderr)
+if _seen_duration_only:
+    # the id IS in the log (the file was found by content, and duration lines
+    # carry the id); what is missing is the statement text before those lines
+    print(f"unique_id {unique_id}: {_seen_duration_only} duration line(s) found, but no statement text: "
+          f"the statement line of the same session does not precede them in the scanned lines "
+          f"(statement logging not written, lines in another file, or the session id differs)",
+          file=sys.stderr)
+else:
+    print(f"not found unique_id: {unique_id}", file=sys.stderr)
 sys.exit(1)
 PYEOF
     )
 
     local py_exit=$?
     if [[ $py_exit -ne 0 ]]; then
-        echo "Error: failed to parse log for unique_id=${unique_id}" >&2
+        echo "Error: no SQL text could be extracted for unique_id=${unique_id} (see the message above)" >&2
         return 1
     fi
 
