@@ -39890,7 +39890,7 @@ Cumulative-counter model:
 Emits a self-contained HTML report. Standalone here; embedded as a heredoc in
 vb_tool_dev (so keep it dependency-free stdlib only, single file, no argv trickery).
 """
-import csv, json, os, sys, html, subprocess, glob, re, gzip, time, functools
+import csv, json, os, sys, html, subprocess, glob, re, gzip, time, functools, zlib
 
 # version of the vb_tool binary generating this report (exported by the bash
 # wrapper, inherited via env); distinct from the per-snap vb_tool_version in
@@ -40017,8 +40017,11 @@ def read_csv_rows(path):
         if os.path.isfile(path):
             with open(path, newline="") as f:
                 return list(csv.DictReader(f))
-    except (csv.Error, UnicodeDecodeError, OSError):
-        pass
+    except (csv.Error, UnicodeDecodeError, OSError, EOFError, zlib.error) as ex:
+        # a truncated or damaged file (half-written gz, bad bytes) must not take
+        # the whole report down: read it as an empty table and say so
+        sys.stderr.write("WARNING: %s is unreadable (%s: %s); read as an empty table\n"
+                         % (gz if os.path.isfile(gz) else path, type(ex).__name__, ex))
     return []
 
 def fetch_pg_settings():
@@ -40349,10 +40352,12 @@ def build_window_from_snaps(begin_dir, end_dir, sqltext_root=None, load_sqltext=
                                            r.get("query", "") for r in csv.DictReader(f)}
                     win["_sqltext_missing"] = False
                     break
-            except (csv.Error, OSError, EOFError):
+            except (csv.Error, OSError, EOFError, zlib.error) as ex:
                 # this candidate is dead (e.g. half-appended gz from a full disk):
                 # drop any partial parse, try the next candidate; _sqltext_missing
                 # only clears when a candidate READS clean (all failed -> WARNING)
+                sys.stderr.write("WARNING: %s is unreadable (%s: %s); SQL texts come from the next candidate or are shown as not found\n"
+                                 % (_spgz if os.path.isfile(_spgz) else _sp, type(ex).__name__, ex))
                 win["_sqltext"] = {}
                 continue
     return win
