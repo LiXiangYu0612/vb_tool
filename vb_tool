@@ -13583,15 +13583,26 @@ run_collect_log_xlog() {
 
     # 2. Establish WAL Filename Boundary
     # Converts the latest LSN to a 24-character hex string to filter out pre-allocated future files.
-    local raw_lsn=$(pg_controldata | awk -F': +' '/Latest checkpoint location/ {print $2}')
+    # pg_controldata needs the data directory: name it when PGDATA is set, and
+    # keep its stderr for the warning below instead of leaking it
+    local ctl_out
+    if [ -n "$PGDATA" ]; then ctl_out=$(pg_controldata -D "$PGDATA" 2>&1); else ctl_out=$(pg_controldata 2>&1); fi
+    local raw_lsn=$(printf '%s\n' "$ctl_out" | awk -F': +' '/Latest checkpoint location/ {print $2}')
     local lsn_high="${raw_lsn%/*}"
     local lsn_low="${raw_lsn#*/}"
 	local lsn_low_padded=$(printf "%08s" "$lsn_low" | tr ' ' '0')
 	# timeline from pg_controldata (hardcoded 1 missed every WAL after a
     # failover/PITR -- timeline>=2 names sort AFTER the boundary and got dropped)
-	local tli=$(pg_controldata 2>/dev/null | awk -F': +' '/TimeLineID/ {print $2; exit}')
+	local tli=$(printf '%s\n' "$ctl_out" | awk -F': +' '/TimeLineID/ {print $2; exit}')
 	[[ "$tli" =~ ^[0-9]+$ ]] || tli=1
-	local boundary_wal=$(printf "%08X%08X000000%02X" "$tli" "0x$lsn_high" "0x${lsn_low_padded:0:2}")
+	local boundary_wal=""
+    if [[ "$raw_lsn" =~ ^[0-9A-Fa-f]+/[0-9A-Fa-f]+$ ]]; then
+	    boundary_wal=$(printf "%08X%08X000000%02X" "$tli" "0x$lsn_high" "0x${lsn_low_padded:0:2}")
+    else
+        # no control file: the names cannot be bounded. Keep the time filter
+        # only and say so; the segments are still what the bundle is after.
+        echo "[WARN ] WAL file names cannot be bounded (pg_controldata: $(printf '%s\n' "$ctl_out" | grep -v '^ *$' | tail -n 1 | cut -c1-160)); pre-allocated future segments may be collected too." >&2
+    fi
 
     # 3. Timestamp Normalization (End Time Calibration)
     # Buffers the search window to ensure files modified shortly after the end_time are considered.
@@ -13606,7 +13617,7 @@ run_collect_log_xlog() {
     # 4. Local WAL Discovery
     # Scans the active WAL directory and filters by the LSN boundary.
     find "$wal_dir" -maxdepth 1 -type f -newermt "$begin_time" ! -newermt "@$adj_end_ts" -printf "%f\t%p\n" | \
-        awk -v boundary="$boundary_wal" '$1 <= boundary {print $2}' | \
+        awk -v boundary="$boundary_wal" 'boundary == "" || $1 <= boundary {print $2}' | \
         head -n "$max_xlog" > "$temp_list"
 
     # 5. Archive Retrieval Decision Logic
@@ -13620,7 +13631,7 @@ run_collect_log_xlog() {
         # Check if the earliest required WAL has already been recycled from local storage.
         local oldest_valid_local
         oldest_valid_local=$(find "$wal_dir" -maxdepth 1 -type f -not -newermt "$begin_time" -printf "%f\n" | \
-            awk -v boundary="$boundary_wal" '$1 <= boundary {print $1}' | head -1)
+            awk -v boundary="$boundary_wal" 'boundary == "" || $1 <= boundary {print $1}' | head -1)
 
         if [[ -z "$oldest_valid_local" ]]; then
             local arch_path=""
