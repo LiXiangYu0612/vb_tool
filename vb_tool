@@ -10660,6 +10660,11 @@ do
    fi
   if [ $j = "-setup" ] 
   then
+     if [ "$MODE" = "verify" ]; then
+         echo "Error: -setup and -verify cannot be combined" >&2
+         ssh_setup_help
+         exit 2
+     fi
      MODE="setup"
      if [ "$CONFIRM" = "no" ]; then
          CONFIRM=yes
@@ -10673,6 +10678,11 @@ do
    fi
   if [ $j = "-verify" ] 
   then
+     if [ "$MODE" = "setup" ]; then
+         echo "Error: -setup and -verify cannot be combined" >&2
+         ssh_setup_help
+         exit 2
+     fi
      MODE="verify"
    fi
   if [ $j = "-help" ] 
@@ -10697,6 +10707,19 @@ do
      echo "  -confirm yes -noPromptPassphrase yes -advanced yes"
      exit 0
    fi
+  # nothing above consumed this word: an unknown option or a stray argument.
+  # It used to be dropped silently, so a mistyped option ("-simpl") changed the mode.
+  # (an exit here ends the whole program, so the help is printed here)
+  case "$j" in
+    -hosts|-user|-logfile|-confirm|-hostfile|-usePassphrase|-noPromptPassphrase) ;;
+    -shared|-exverify|-advanced|-simple|-setup|-verify|-help) ;;
+    -*) echo "Error: unknown option '$j'" >&2
+     ssh_setup_help
+     exit 2 ;;
+    *)  echo "Error: unexpected argument '$j'" >&2
+     ssh_setup_help
+     exit 2 ;;
+  esac
   i=`expr $i + 1`
   shift 1
 done
@@ -10741,7 +10764,7 @@ fi
 if test -z "$HOSTS" || test -z "$USR" || test -z "$MODE"
 then
 ssh_setup_help
-exit 1
+exit 2
 fi
 
 if [ -d $LOGFILE ]; then
