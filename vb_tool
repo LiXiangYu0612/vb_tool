@@ -45659,8 +45659,9 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                     # keeps its decimals
                     fmt_rate(_sc_d / duration) if (_sc_ok and duration) else "-"))
     if _sc_d < 0:
-        note("WARNING: negative SQL calls delta — possible unique-SQL stats reset "
-             "(instr_unique_sql_count change / reset).")
+        note("WARNING: negative SQL calls delta -- a counter rolled back inside the window "
+             "(unique-SQL entries dropped when the unique-SQL memory table is full, a statistics "
+             "reset, or an instance restart).")
     lp("deadlocks", "deadlocks")
     lp("conflicts", "conflicts")
     lp("temp bytes", "temp_bytes")
@@ -47270,7 +47271,7 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                              "-" if v1 < 0 else dim_fmt(v1), "-" if v2 < 0 else dim_fmt(v2),
                              "-" if v1 < 0 else "%.1f%%" % pct(v1, _sum1),
                              "-" if v2 < 0 else "%.1f%%" % pct(v2, _sum2),
-                             _pdiff, badge + ("<span class='bad'>stats reset</span>" if _rst else "")))
+                             _pdiff, badge + ("<span class='bad'>counter rollback</span>" if _rst else "")))
         parts.append('</table>')
 
     def sql_mem_block_diff(label, order_col, dim_header):
@@ -47312,11 +47313,12 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
                              "-" if v1 < 0 else fmt_int(v1), "-" if v2 < 0 else fmt_int(v2),
                              "-" if not (e1 > 0 and v1 >= 0) else fmt_int(v1 / e1),
                              "-" if not (e2 > 0 and v2 >= 0) else fmt_int(v2 / e2),
-                             _pdiff, badge + ("<span class='bad'>stats reset</span>" if _rst else "")))
+                             _pdiff, badge + ("<span class='bad'>counter rollback</span>" if _rst else "")))
         parts.append('</table>')
     if any(d.get(c, 0.0) < 0 for d in list(ST1.values()) + list(ST2.values())
            for c in ("n_calls", "db_time", "cpu_time", "data_io_time", "physical_reads")):
-        note("some SQL counters fell between snapshots (stats reset in a window): "
+        note("some SQL counters are lower at a period's end than at its start (counter rollback "
+             "inside the period: unique-SQL entries dropped, statistics reset or restart). "
              "'-' marks the affected rows/columns, which are left out of the %T base")
     sql_block_diff("SQL ordered by DB Time", "db_time", "DB Time (ms)", ms_of_g)
     sql_block_diff("SQL ordered by CPU Time", "cpu_time", "CPU Time (ms)", ms_of_g)
