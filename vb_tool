@@ -5677,14 +5677,20 @@ run_memhist() {
             fi
         fi
         
-        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+        # 1-2 digit fields like the HH and HH:MM branches above; the entry gate
+        # (_vb_valid_ts) accepts them, so a two-digit-only test here failed the
+        # command after it had passed that gate
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$ ]]; then
             local hour_part="${BASH_REMATCH[1]}"
             local minute_part="${BASH_REMATCH[2]}"
             local second_part="${BASH_REMATCH[3]}"
             if [ "$hour_part" -ge 0 ] && [ "$hour_part" -le 23 ] && \
                [ "$minute_part" -ge 0 ] && [ "$minute_part" -le 59 ] && \
                [ "$second_part" -ge 0 ] && [ "$second_part" -le 59 ]; then
-                echo "$input"
+                printf -v hour_part "%02d" "$((10#$hour_part))"
+                printf -v minute_part "%02d" "$((10#$minute_part))"
+                printf -v second_part "%02d" "$((10#$second_part))"
+                echo "${input%%[[:space:]]*} $hour_part:$minute_part:$second_part"
                 return 0
             else
                 echo "Error: Invalid time value: $hour_part:$minute_part:$second_part" >&2
@@ -5709,12 +5715,12 @@ run_memhist() {
     else
         begin_time=$(format_time "$begin_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
         
         end_time=$(format_time "$end_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
     fi
     
@@ -6759,14 +6765,20 @@ run_wdr_tabstat() {
             fi
         fi
 
-        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+        # 1-2 digit fields like the HH and HH:MM branches above; the entry gate
+        # (_vb_valid_ts) accepts them, so a two-digit-only test here failed the
+        # command after it had passed that gate
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$ ]]; then
             local hour_part="${BASH_REMATCH[1]}"
             local minute_part="${BASH_REMATCH[2]}"
             local second_part="${BASH_REMATCH[3]}"
             if [ "$hour_part" -ge 0 ] && [ "$hour_part" -le 23 ] && \
                [ "$minute_part" -ge 0 ] && [ "$minute_part" -le 59 ] && \
                [ "$second_part" -ge 0 ] && [ "$second_part" -le 59 ]; then
-                echo "$input"
+                printf -v hour_part "%02d" "$((10#$hour_part))"
+                printf -v minute_part "%02d" "$((10#$minute_part))"
+                printf -v second_part "%02d" "$((10#$second_part))"
+                echo "${input%%[[:space:]]*} $hour_part:$minute_part:$second_part"
                 return 0
             else
                 echo "Error: Invalid time value: $hour_part:$minute_part:$second_part" >&2
@@ -6790,12 +6802,12 @@ run_wdr_tabstat() {
     else
         begin_time=$(format_time "$begin_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
 
         end_time=$(format_time "$end_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
     fi
 
@@ -6996,14 +7008,20 @@ run_wdr_topsql() {
             fi
         fi
         
-        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+        # 1-2 digit fields like the HH and HH:MM branches above; the entry gate
+        # (_vb_valid_ts) accepts them, so a two-digit-only test here failed the
+        # command after it had passed that gate
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$ ]]; then
             local hour_part="${BASH_REMATCH[1]}"
             local minute_part="${BASH_REMATCH[2]}"
             local second_part="${BASH_REMATCH[3]}"
             if [ "$hour_part" -ge 0 ] && [ "$hour_part" -le 23 ] && \
                [ "$minute_part" -ge 0 ] && [ "$minute_part" -le 59 ] && \
                [ "$second_part" -ge 0 ] && [ "$second_part" -le 59 ]; then
-                echo "$input"
+                printf -v hour_part "%02d" "$((10#$hour_part))"
+                printf -v minute_part "%02d" "$((10#$minute_part))"
+                printf -v second_part "%02d" "$((10#$second_part))"
+                echo "${input%%[[:space:]]*} $hour_part:$minute_part:$second_part"
                 return 0
             else
                 echo "Error: Invalid time value: $hour_part:$minute_part:$second_part" >&2
@@ -7027,12 +7045,12 @@ run_wdr_topsql() {
     else
         begin_time=$(format_time "$begin_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
         
         end_time=$(format_time "$end_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
     fi
     
@@ -7266,14 +7284,20 @@ run_wdr_summary() {
             fi
         fi
         
-        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+        # 1-2 digit fields like the HH and HH:MM branches above; the entry gate
+        # (_vb_valid_ts) accepts them, so a two-digit-only test here failed the
+        # command after it had passed that gate
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$ ]]; then
             local hour_part="${BASH_REMATCH[1]}"
             local minute_part="${BASH_REMATCH[2]}"
             local second_part="${BASH_REMATCH[3]}"
             if [ "$hour_part" -ge 0 ] && [ "$hour_part" -le 23 ] && \
                [ "$minute_part" -ge 0 ] && [ "$minute_part" -le 59 ] && \
                [ "$second_part" -ge 0 ] && [ "$second_part" -le 59 ]; then
-                echo "$input"
+                printf -v hour_part "%02d" "$((10#$hour_part))"
+                printf -v minute_part "%02d" "$((10#$minute_part))"
+                printf -v second_part "%02d" "$((10#$second_part))"
+                echo "${input%%[[:space:]]*} $hour_part:$minute_part:$second_part"
                 return 0
             else
                 echo "Error: Invalid time value: $hour_part:$minute_part:$second_part" >&2
@@ -7297,12 +7321,12 @@ run_wdr_summary() {
     else
         begin_time=$(format_time "$begin_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
         
         end_time=$(format_time "$end_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
     fi
     
@@ -7533,14 +7557,20 @@ run_wdr_event() {
             fi
         fi
         
-        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})$ ]]; then
+        # 1-2 digit fields like the HH and HH:MM branches above; the entry gate
+        # (_vb_valid_ts) accepts them, so a two-digit-only test here failed the
+        # command after it had passed that gate
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$ ]]; then
             local hour_part="${BASH_REMATCH[1]}"
             local minute_part="${BASH_REMATCH[2]}"
             local second_part="${BASH_REMATCH[3]}"
             if [ "$hour_part" -ge 0 ] && [ "$hour_part" -le 23 ] && \
                [ "$minute_part" -ge 0 ] && [ "$minute_part" -le 59 ] && \
                [ "$second_part" -ge 0 ] && [ "$second_part" -le 59 ]; then
-                echo "$input"
+                printf -v hour_part "%02d" "$((10#$hour_part))"
+                printf -v minute_part "%02d" "$((10#$minute_part))"
+                printf -v second_part "%02d" "$((10#$second_part))"
+                echo "${input%%[[:space:]]*} $hour_part:$minute_part:$second_part"
                 return 0
             else
                 echo "Error: Invalid time value: $hour_part:$minute_part:$second_part" >&2
@@ -7568,12 +7598,12 @@ run_wdr_event() {
     else
         begin_time=$(format_time "$begin_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
         
         end_time=$(format_time "$end_time")
         if [ $? -ne 0 ]; then
-            return 1
+            return 2
         fi
     fi
     
