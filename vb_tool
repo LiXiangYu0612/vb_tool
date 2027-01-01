@@ -12421,14 +12421,25 @@ run_collect_log_nodes_info() {
                     if [ "\$_tep" -ge "\$_b_ep" ] 2>/dev/null && [ "\$_tep" -le "\$_e_ep" ] 2>/dev/null; then
                         _snap_list="\$_snap_list \$(basename "\$_sd" | sed 's/snap_//')"
                     fi
-                done < <(ls -d "\$_awr_root"/snap_* 2>/dev/null | sort -t_ -k2 -n)
+                # order by the numeric snapshot id (the text after the last "_"):
+                # the default root path itself contains an "_" (.vb_tool), so the
+                # former "sort -t_ -k2 -n" compared one common key and fell back to
+                # lexicographic order -- 1, 10, 11, 2 -- and paired the wrong snaps
+                done < <(ls -d "\$_awr_root"/snap_* 2>/dev/null | awk -F_ '{print \$NF " " \$0}' | sort -n -k1,1 | cut -d' ' -f2-)
                 _snaps=(\$_snap_list)
                 if [ \${#_snaps[@]} -ge 2 ]; then
                     echo "[INFO ] AWR: \${#_snaps[@]} snapshots in range -> \$(( \${#_snaps[@]} - 1 )) report(s)" >&2
                     for ((i=0; i<\${#_snaps[@]}-1; i++)); do
-                        "\$vb_tool_path" awr awrrpt begin "\${_snaps[\$i]}" end "\${_snaps[\$((i+1))]}" >/dev/null 2>&1
-                        _rpt=\$(ls -t "\${VB_TOOL_HOME:-\$HOME/.vb_tool}/awr_reports"/*.html 2>/dev/null | head -1)
-                        [ -n "\$_rpt" ] && [ -f "\$_rpt" ] && cp "\$_rpt" "$nd/awr/"
+                        # the copied report is the one awrrpt itself names on its
+                        # "report :" line; a failed call copies nothing and says so
+                        # (the newest OLD report used to stand in for it)
+                        _r_out=\$("\$vb_tool_path" awr awrrpt begin "\${_snaps[\$i]}" end "\${_snaps[\$((i+1))]}" 2>&1); _r_rc=\$?
+                        _rpt=\$(printf '%s\n' "\$_r_out" | sed -n 's/^ *report : \(.*\/awr_[^/]*\)\$/\1/p' | tail -n 1)
+                        if [ "\$_r_rc" -eq 0 ] && [ -n "\$_rpt" ] && [ -f "\$_rpt" ]; then
+                            cp "\$_rpt" "$nd/awr/"
+                        else
+                            echo "[WARN ] AWR: no report for snapshots \${_snaps[\$i]} -> \${_snaps[\$((i+1))]}: \$(printf '%s\n' "\$_r_out" | grep -v '^ *\$' | tail -n 1 | cut -c1-160)" >&2
+                        fi
                     done
                     echo "[INFO ] AWR: \$(ls "$nd/awr"/*.html 2>/dev/null | wc -l) report(s) saved to $nd/awr" >&2
                 fi
