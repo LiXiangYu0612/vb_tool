@@ -920,7 +920,10 @@ SYSFS_BASE = "/sys/class/block"
 MODULE_BASE = "/sys/module"
 SECTOR_SIZE = 512
 VALUE_MISSING = "-"
-FILTER_REGEX = r"(^dm|^loop|^[a-z]+\d+p\d+$|^[a-z]+\d+n\d+p\d+$)"
+# not listed: loop devices and the partitions of NVMe and md devices.
+# device-mapper devices (multipath, LVM, LUKS) have a queue of their own and are
+# listed like any other disk; they have no scheduler, so SCHED shows '-'.
+FILTER_REGEX = r"(^loop|^[a-z]+\d+p\d+$|^[a-z]+\d+n\d+p\d+$)"
 
 COLUMN_MAP = {
     "DEVNAME": {"source": "devname", "verbose_source": "{dev_path}"},
