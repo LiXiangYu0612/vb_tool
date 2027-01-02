@@ -48213,6 +48213,12 @@ def _topsql_rows(win, metric, top_n):
                      "%.1f" % pct if pct is not None else "-"])
     return rows
 
+def _statement_mem_one_sided(win):
+    """True when exactly one snapshot of the window carries statement_mem: a
+    delta over such a window would be the other side's cumulative counters."""
+    return bool(win["db"].get(("begin", "statement_mem"), [])) != \
+        bool(win["db"].get(("end", "statement_mem"), []))
+
 def text_topsql(win, metric, top_n, detail_wins=None):
     """wdr_topsql screen equivalent for one awr window. avg_tt uses db_time
     (same source as the awrrpt Top SQL by DB Time section). detail_wins (a
@@ -48225,8 +48231,7 @@ def text_topsql(win, metric, top_n, detail_wins=None):
         # both sides absent (legacy snaps) also cannot rank -- precise
         # notes, not the generic no-rows message
         _smb = bool(win["db"].get(("begin", "statement_mem"), []))
-        _sme = bool(win["db"].get(("end", "statement_mem"), []))
-        if _smb != _sme:
+        if _statement_mem_one_sided(win):
             lines.append("(no rows: statement_mem capture missing on one side of the window (older snapshot))")
             return 0, "\n".join(lines)
         if not _smb:
@@ -48251,9 +48256,21 @@ def text_topsql(win, metric, top_n, detail_wins=None):
                "avg_io_ms", "avg_cr", "avg_pr", "avg_rows", "pct%"]
     lines.append(_text_table(headers, rows, align="l" + "r" * 12))
     if detail_wins:
+        # the same guard as above, per interval: an interval whose begin or end
+        # snapshot has no statement_mem cannot be ranked on a memory dimension;
+        # such intervals are named under the table instead of being dropped
+        skipped = []
+        def _rows(w):
+            if metric in MEM_DIM_COLUMNS and _statement_mem_one_sided(w):
+                skipped.append(_win_tr_label(w))
+                return None
+            return _topsql_rows(w, metric, top_n)
         lines += _text_snapshot_table("awr topsql snapshot", headers, "l" + "r" * 13,
-                                      detail_wins,
-                                      lambda w: _topsql_rows(w, metric, top_n))
+                                      detail_wins, _rows)
+        if skipped:
+            lines.append("(no rows for %d interval(s), statement_mem capture missing on one side"
+                         " of the interval (older snapshot): %s)"
+                         % (len(skipped), ", ".join(skipped)))
     return 0, "\n".join(lines)
 
 def _event_rows(win, event_filter):
