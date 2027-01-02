@@ -8960,9 +8960,7 @@ run_relxlog() {
     END{
             PROCINFO["sorted_in"]="@val_num_desc"
             printf("%12s %12s %8s %-50s \n","RedoSize(k)","RedoEntries","%Size","Type")
-            cnt=0;
             for (type in type_size) {
-                if (++cnt > 30) break;
                 printf("%12.1f %12d %7.1f%% %-50s\n", 
                        type_size[type]/1024,
                        type_cnt[type],
@@ -8972,9 +8970,7 @@ run_relxlog() {
             
             FS="/"
             printf("\n\n%12s %12s %8s %-10s %-10s\n","RedoSize(k)","RedoEntries","%Size","DBID","RelID")
-            cnt=0;
             for (rel in rel_size) {
-                if (++cnt > 30) break;
                 $0=rel;
                 printf("%12.1f %12d %7.1f%% %-10s %-10s\n",
                        rel_size[rel]/1024,
