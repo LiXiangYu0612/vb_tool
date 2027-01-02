@@ -11511,6 +11511,36 @@ END \$\$
 EOF
             ;;
         end)
+            # Preflight: the report needs the baseline that 'workload begin' stores
+            # (six vb_tool_*_bak tables in the postgres database) and a reachable
+            # database. Without this check the OS section was printed first and the
+            # database sections failed query by query.
+            local _wl_names="'vb_tool_time_bak','vb_tool_statement_bak','vb_tool_event_bak','vb_tool_instance_bak','vb_tool_database_bak','vb_tool_pagew_bak'"
+            local _wl_tabs _wl_rows _wl_err _wl_rc
+            _wl_err=$(mktemp "${TMPDIR:-/tmp}/vb_wl_chk.XXXXXX" 2>/dev/null) || _wl_err=/dev/null
+            _wl_tabs=$(psql -d postgres -qAtXc "select count(distinct c.relname) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and c.relname in ($_wl_names)" 2>"$_wl_err")
+            _wl_rc=$?
+            if [ "$_wl_rc" -ne 0 ]; then
+                echo "Error: workload end cannot read the database:" >&2
+                [ -s "$_wl_err" ] && sed 's/^/  /' "$_wl_err" >&2
+                [ "$_wl_err" != /dev/null ] && rm -f "$_wl_err"
+                return 1
+            fi
+            if [ "$_wl_tabs" != "6" ]; then
+                echo "Error: no workload baseline in database postgres ($_wl_tabs of 6 vb_tool_*_bak tables found); run 'workload begin' first" >&2
+                [ -s "$_wl_err" ] && sed 's/^/  /' "$_wl_err" >&2
+                [ "$_wl_err" != /dev/null ] && rm -f "$_wl_err"
+                return 1
+            fi
+            _wl_rows=$(psql -d postgres -qAtXc "select count(*) from vb_tool_time_bak" 2>"$_wl_err")
+            _wl_rc=$?
+            if [ "$_wl_rc" -ne 0 ] || [ "${_wl_rows:-0}" -lt 1 ] 2>/dev/null; then
+                echo "Error: the workload baseline is empty or unreadable (vb_tool_time_bak); run 'workload begin' again" >&2
+                [ -s "$_wl_err" ] && sed 's/^/  /' "$_wl_err" >&2
+                [ "$_wl_err" != /dev/null ] && rm -f "$_wl_err"
+                return 1
+            fi
+            [ "$_wl_err" != /dev/null ] && rm -f "$_wl_err"
             local order_field=""
             local total_time_sql=""
             local total_time_label=""
