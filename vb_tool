@@ -346,13 +346,15 @@ ssh_setup_help() {
 
 dead_tups_help() {
     echo "Options for dead_tups:"
-    echo "  Usage: vb_tool dead_tups -d <database> [-s <schema>] [-t <table>]"
-    echo "  Description: display dead tuples information"
+    echo "  Usage: vb_tool dead_tups -d <database> [-s <schema>] [-t <table>] [-n <number>]"
+    echo "  Description: display dead tuples information: the tables with the most dead tuples"
     echo "  -P <port>: database port (default: current \$PGPORT)"
     echo "  Options:"
     echo "    -d: database name (required)"
     echo "    -s: schema name"
     echo "    -t: table name"
+    echo "    -n: number of tables to list, those with the most dead tuples (default 30);"
+    echo "        the line under the list says how many tables have dead tuples"
     echo ""
 }
 
@@ -11237,10 +11239,12 @@ run_dead_tups() {
     PSQL_OPTS=()
     local db_param=""
     
-    while getopts ":d:s:t:" opt; do
+    local topn=30
+    while getopts ":d:s:t:n:" opt; do
       case $opt in
         d) db_param="$OPTARG" ;;
         s) _dt_s=${OPTARG//\'/\'\'}; CONDITIONS+=("and n.nspname = '$_dt_s'") ;;
+        n) topn="$OPTARG" ;;
         t) _dt_t=${OPTARG//\'/\'\'}; CONDITIONS+=("and c.relname = '$_dt_t'") ;;
         \?) echo "Invalid option: -$OPTARG" >&2; return 2 ;;
         :) echo "Option -$OPTARG requires argument" >&2; return 2 ;;
@@ -11261,6 +11265,11 @@ run_dead_tups() {
         dead_tups_help
         return 2   # usage error: -d required
     fi
+    case "$topn" in ''|0|*[!0-9]*)
+        echo "Error: -n expects a positive integer, got '$topn'" >&2
+        return 2;; esac
+    _vb_uint_ok "$topn" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$topn'" >&2; return 2; }
+    _vb_uint_norm topn
 
     WHERE_CLAUSE=''
     
@@ -11271,6 +11280,19 @@ run_dead_tups() {
         WHERE_CLAUSE="$WHERE_CLAUSE $condition"
       fi
     done
+
+    # The list shows the top N tables by dead tuples. How many tables have dead
+    # tuples at all is read first, so the list can say whether it is complete.
+    local _dt_total _dt_line=""
+    _dt_total=$(psql -X -At -d "$db_param" -c "select count(*) from pg_class c left join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r','t','m') and pg_stat_get_dead_tuples(c.oid) > 0 $WHERE_CLAUSE" 2>/dev/null) || _dt_total=""
+    case "$_dt_total" in ''|*[!0-9]*) _dt_total="" ;; esac
+    if [ -n "$_dt_total" ]; then
+        if [ "$_dt_total" -gt "$topn" ]; then
+            _dt_line="\\echo 'Top ${topn} of ${_dt_total} table(s) with dead tuples are listed; -n <number> lists more'"
+        else
+            _dt_line="\\echo '${_dt_total} table(s) with dead tuples, all listed'"
+        fi
+    fi
 
     psql -P footer=off -d "$db_param"  <<EOF
 \echo '=========================='
@@ -11308,7 +11330,8 @@ SELECT c.oid AS relid, concat(n.nspname,'.',c.relname) as tablename,age(relfroze
   WHERE c.relkind in ('r', 't', 'm')
   $WHERE_CLAUSE
  order by n_dead_tup desc ,reltuples desc 
- limit 30;
+ limit ${topn};
+${_dt_line}
 \echo '=========================='
 \echo 'Show parameter from vacuum'
 \echo '=========================='
