@@ -34,7 +34,7 @@ vb_tool list
 ## 全局选项
 
 - `-P <port>`：所有连接数据库的命令均可用，指定实例端口（仅本次调用生效，等同临时设置 `PGPORT`；支持前置、尾置、粘连 `-P5433` 三种写法）。不带 `-P` 时连接当前 `$PGPORT` 环境变量指向的实例。
-- 各命令支持 `-h` / `-help` / `--help` 查看帮助。例外：`awr` 的子命令（`list/show/delete/config`）无参数即显示用法，`-h` 会被当作参数解析。
+- 各命令支持 `-h` / `-help` / `--help` 查看帮助；`awr` 的子命令同样接受（打印 awr 总帮助）。
 
 ## 命令列表（节选）
 
@@ -69,7 +69,7 @@ vb_tool list
 | `awr show` | 总览：运行状态 / 采样间隔 / 保留期 / 最老最新快照 |
 | `awr delete until <time>` | 手动按时间清理快照 / 采样日志 / HTML 报告 |
 | `awr config retention <days>` | 保留期（默认 8 天，0=永久；改小立即清理过期数据） |
-| `awr config interval <min>` | 采样间隔（1-60 分钟，默认 60；enabled 状态下改完即时生效） |
+| `awr config interval <min>` | 采样间隔（10-1440 分钟，默认 60；enabled 状态下改完即时生效） |
 | `analyze_log` / `analyze_log_v2` | 数据库日志分析（v2 输出 HTML 报告） |
 | `wdr_summary` / `wdr_topsql` / `wdr_tabstat` / `wdr_event` | WDR 报告数据提取分析 |
 | `osw_netstat` | 解析 OSWbb oswnetstat 归档（v8/zzz/gz/批量） |
@@ -77,7 +77,7 @@ vb_tool list
 | `tps` / `tabstat` / `tabsize` / `sqlstat` | 性能与对象统计 |
 | `lock_details` / `lockchain` | 锁等待分析 |
 | `sqlhc` | SQL 健康检查（支持 .log/.csv 及其 .gz 压缩日志） |
-| `vtop` | oratop 风格实时监控：主屏显示 OS 与数据库两块，11 个子屏（`s` 会话、`l` 长事务、`a` 负载速率、`e` 等待事件、`x` WAL、`r` 复制、`m` 内存、`t` TOPSQL、`k` 锁、`g` 线程栈），跨帧增量、阈值着色、终端能力自适应；`-i` / `--once` / `--color` / `--no-color` / `--plain` |
+| `vtop` | oratop 风格实时监控：主屏显示 OS 与数据库两块，15 个子屏（`s` 会话、`l` 长事务、`a` 负载速率、`e` 等待事件、`x` WAL、`r` 复制、`m` 内存、`t` TOPSQL、`k` 锁、`g` 线程栈、`d` iostat、`c` cpu、`v` vmstat、`n` net、`f` OS 内存），跨帧增量、阈值着色、终端能力自适应；`-I`/`-i`/`-O`/`-o` 主屏/子屏刷新间隔（秒）、`--once` 输出一帧、`--color` / `--no-color` / `--plain`（另认 `NO_COLOR`、`VB_TOOL_COLOR` 环境变量） |
 
 完整命令见 `vb_tool list`。
 
@@ -104,7 +104,9 @@ vb_tool list
 
 - VastBase 数据库，且 PATH 中有 `psql` 客户端（工具直接调用 `psql`）
 - Python 3（内嵌报告渲染等需要）
-- 常用系统工具: `top`, `sar`, `iostat`, `free`, `df`, `ip`
+- 常用系统工具: `top`, `sar`, `iostat`, `pidstat`, `mpstat`, `vmstat`, `free`, `df`, `ip`, `ss`, `lsblk`, `dmesg`
+- 部分命令另需: `pg_xlogdump`（xlogcom / relxlog）、`perf`（flamegraph）、`vb_ctl`（stack）、`watch`（net）
+- 基础工具: bash 4.2+、`timeout`、`flock`、`awk`、`sed`、`gzip`
 
 ## 版本历史
 

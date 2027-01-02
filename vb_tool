@@ -2,7 +2,7 @@
 #--------------------------------------------------------------------------------
 #-- File name:   vb_tool
 #-- Version  ：  v2.6.26
-#-- Commit at： 2026-10-11 17:25:00
+#-- Commit at： 2026-12-31 14:35:13
 #-- Purpose:     Vastbase Script Tool
 #-- Author:      MVS & Second-line Team
 #--------------------------------------------------------------------------------
@@ -33065,6 +33065,10 @@ vtop_help() {
     echo "                sub : ESC = back; Enter = refresh; q / Ctrl+C = quit;"
     echo "                      any other key = refresh"
     echo "                (keys are case-sensitive)"
+    echo "    pages:      s=sess l=ltx a=istat e=wait x=xlog r=repl m=dbmem+memctx+topmem"
+    echo "                t=topsql k=lock g=stack d=iostat c=cpu v=vmstat n=net f=osmem"
+    echo "                (the same 15 pages as the main-screen HINT line; at the"
+    echo "                 Enter: prompt type the letter, e.g. k)"
     echo ""
 }
 
@@ -38786,9 +38790,9 @@ Usage: vb_tool awr <create|enable|disable|awrrpt|awrdiff|baseline|topsql|event|s
   list [YYYY-MM-DD]        list snapshots (newest first)
   show                     run status / interval / retention / snapshot overview
   delete until <time>      purge old snapshots + logs + reports
-  config                   show retention / interval
-  config retention <days> | interval <min>
-                           set them
+  config                   show retention / interval / datadir
+  config retention <days> | interval <min> | datadir <dir>|default
+                           set them (datadir moves existing data)
 EOF
 
 }
@@ -49648,7 +49652,7 @@ def main():
         if text_section == "topsql" and not n_given:
             top_n = 10        # awr topsql default differs from awrrpt's 30
         if text_section == "tabstat" and not (text_db and text_schema and text_table):
-            sys.stderr.write("Error: --text tabstat needs --db NAME --schema NAME --table NAME\n"); return 2
+            sys.stderr.write("Error: awr tabstat needs -d <db> -s <schema> -t <table>\n"); return 2
         if text_section == "sqlhist" and not text_sql_id:
             sys.stderr.write("Error: --text sqlhist needs --sql-id ID\n"); return 2
 
@@ -51598,7 +51602,7 @@ _awr_config() {
             return 0
             ;;
         *)
-            echo "Error: unknown config key '$what' (expect retention | interval)" >&2
+            echo "Error: unknown config key '$what' (expect retention | interval | datadir)" >&2
             return 2;;
     esac
 }
