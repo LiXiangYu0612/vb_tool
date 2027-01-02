@@ -12495,7 +12495,12 @@ run_collect_log_nodes_info() {
         mkdir -p "$nd/awr"
         if [ -n "\$vb_tool_path" ] && [ -x "\$vb_tool_path" ]; then
             _awr_port="\${PGPORT:-5432}"
-            _awr_root="\$(awk -F'|' -v p="\$_awr_port" '\$1==p{print \$2; exit}' "\$HOME/.vb_tool/awr_datadir" 2>/dev/null)"
+            # override table: under VB_TOOL_HOME, then the ~/.vb_tool table (as _awr_datadir_get does)
+            _awr_tab="\${VB_TOOL_HOME:-\$HOME/.vb_tool}/awr_datadir"
+            _awr_root="\$(awk -F'|' -v p="\$_awr_port" '\$1==p{print \$2; exit}' "\$_awr_tab" 2>/dev/null)"
+            if [ -z "\$_awr_root" ] && [ -n "\$VB_TOOL_HOME" ] && [ -r "\$HOME/.vb_tool/awr_datadir" ]; then
+                _awr_root="\$(awk -F'|' -v p="\$_awr_port" '\$1==p{print \$2; exit}' "\$HOME/.vb_tool/awr_datadir" 2>/dev/null)"
+            fi
             if [ -n "\$_awr_root" ]; then _awr_root="\$_awr_root/.vb_tool/awrs/\$_awr_port"; else _awr_root="\${VB_TOOL_HOME:-\$HOME/.vb_tool}/awrs/\$_awr_port"; fi
             if [ -d "\$_awr_root" ]; then
                 _b_ep=\$(date -d "$begin_time" +%s 2>/dev/null)
@@ -38599,14 +38604,28 @@ _awr_lock8_release() {
 # "A"): the override dir plays the $HOME role, everything under it keeps the
 # exact default shape <dir>/.vb_tool/awrs/<port>/... The override table lives
 # OUTSIDE any datadir (it must survive its own migration):
-# $HOME/.vb_tool/awr_datadir, one "port|dir" line per override.
-_awr_datadir_get() {   # -> override dir for the current port ("" = default)
-    local f="${HOME}/.vb_tool/awr_datadir"
-    [ -r "$f" ] && awk -F'|' -v p="${PGPORT:-5432}" '$1==p{print $2; exit}' "$f" 2>/dev/null
+# <VB_TOOL_HOME or ~/.vb_tool>/awr_datadir, one "port|dir" line per override.
+_awr_datadir_table() { echo "${VB_TOOL_HOME:-$HOME/.vb_tool}/awr_datadir"; }
+
+# The ~/.vb_tool table when VB_TOOL_HOME points elsewhere. Earlier versions
+# always wrote the table to ~/.vb_tool, whatever VB_TOOL_HOME was; an override
+# written there is still read, so the data root does not move on upgrade.
+_awr_datadir_legacy_table() {
+    [ -n "${VB_TOOL_HOME:-}" ] && [ "${HOME}/.vb_tool/awr_datadir" != "$(_awr_datadir_table)" ] \
+        && echo "${HOME}/.vb_tool/awr_datadir"
+    return 0
 }
-_awr_datadir_set() {   # _awr_datadir_set <port> <dir>   ("" clears the entry)
-    local f="${HOME}/.vb_tool/awr_datadir" p="$1" d="$2"
-    mkdir -p "${HOME}/.vb_tool" 2>/dev/null || return 1
+_awr_datadir_get() {   # -> override dir for the current port ("" = default)
+    local f r
+    f=$(_awr_datadir_table)
+    [ -r "$f" ] && r=$(awk -F'|' -v p="${PGPORT:-5432}" '$1==p{print $2; exit}' "$f" 2>/dev/null)
+    [ -n "$r" ] && { echo "$r"; return 0; }
+    f=$(_awr_datadir_legacy_table)
+    [ -n "$f" ] && [ -r "$f" ] && awk -F'|' -v p="${PGPORT:-5432}" '$1==p{print $2; exit}' "$f" 2>/dev/null
+    return 0
+}
+_awr_datadir_write() {   # _awr_datadir_write <table> <port> <dir>   ("" drops the line of the port)
+    local f="$1" p="$2" d="$3"
     (
         flock -w 5 9 || exit 1
         # first write: the table file does not exist yet -- awk on a missing
@@ -38616,6 +38635,21 @@ _awr_datadir_set() {   # _awr_datadir_set <port> <dir>   ("" clears the entry)
         awk -v p="$p" -v d="$d" 'BEGIN{FS=OFS="|"} $1!=p{print} END{if(d!="")print p "|" d}' \
             "$f" > "$f.new" && mv "$f.new" "$f"
     ) 9>"${f}.lock"
+}
+_awr_datadir_set() {   # _awr_datadir_set <port> <dir>   ("" clears the entry)
+    local f; f=$(_awr_datadir_table)
+    mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+    # An entry of this port in the ~/.vb_tool table would still be read by
+    # _awr_datadir_get once this table has none, so it is dropped as well.
+    local old; old=$(_awr_datadir_legacy_table)
+    if [ -n "$old" ] && [ -r "$old" ] && grep -q "^$1|" "$old" 2>/dev/null; then
+        if ! _awr_datadir_write "$old" "$1" ""; then
+            # a new entry is read before the ~/.vb_tool table anyway; only a
+            # cleared override would come back from there
+            [ -z "$2" ] && return 1
+        fi
+    fi
+    _awr_datadir_write "$f" "$1" "$2"
 }
 # _awr_datadir_migrate <dir|default> -- switch THIS port's data root. Fail
 # hard (user order 2026-10-31): existing content is MOVED, not copied; any
@@ -51144,7 +51178,7 @@ _awr_config() {
         echo "  interval  : ${i} min"
         local dd; dd=$(_awr_datadir_get)
         if [ -n "$dd" ]; then echo "  datadir   : $dd (root: $(_awr_root))"
-        else echo "  datadir   : default (\$HOME)"; fi
+        else echo "  datadir   : default (root: ${VB_TOOL_HOME:-$HOME/.vb_tool}/awrs/${PGPORT:-5432})"; fi
         echo "usage: vb_tool awr config retention <days>   (0 = never purge, max 3650)"
         echo "       vb_tool awr config interval <min>     (10-1440)"
         echo "       vb_tool awr config datadir <dir>|default  (moves existing data; fails hard on error)"
