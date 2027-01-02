@@ -493,7 +493,8 @@ tabsize_help() {
     echo "  Description: display top number size of tables (including all indexes)"
     echo "  -P <port>: database port (default: current \$PGPORT)"
     echo "  Options:"
-    echo "    -a: get tablesizes from all databases (optional, -a all)"
+    echo "    -a all: all databases that allow connections, top N over all of them;"
+    echo "            -s / -t apply in every database; not together with -d"
     echo "    -d: database name (optional, default: postgres)"
     echo "    -s: schema name (optional)"
     echo "    -t: table name (optional)"
@@ -8240,6 +8241,74 @@ EOF
     fi
 }
 
+# _tabsize_all_databases <top N> <query of one database> -- "tabsize -a all".
+# One connection to every database that allows connections; the top N is taken
+# over all of them. A database that cannot be read is named in a WARN line and
+# makes the command return 1. The probes run with -X (no psqlrc): their output
+# is collected as text.
+_tabsize_all_databases() {
+    local n="$1" body="$2"
+    local dbs d nd=0 bad=0 probe rows err final out
+    dbs=$(psql -X -At -d postgres -c "select datname from pg_database where not datistemplate and datallowconn order by 1" 2>/dev/null) \
+        || { echo "Error: cannot list the databases" >&2; return 1; }
+    for d in $dbs; do nd=$((nd + 1)); done
+    echo "dbname is ${nd} database(s)"
+    probe=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.sql) || return 1
+    rows=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.rows) || { rm -f "$probe"; return 1; }
+    err=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.err) || { rm -f "$probe" "$rows"; return 1; }
+    final=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.sql) || { rm -f "$probe" "$rows" "$err"; return 1; }
+    trap 'rm -f "$probe" "$rows" "$err" "$final"' RETURN
+    # the probes run with -X and \timing off; only the tuple lines are kept
+    # (each of them starts with "(")
+    cat <<EOF > "$probe"
+\timing off
+select format('(%L,%L,%L,%s,%s,%s,%s,%s)', dbname, schemaname, tablename, coalesce(table_size::text,'NULL'), coalesce(indexes_size::text,'NULL'), coalesce(toast_size::text,'NULL'), coalesce(toast_indexes_size::text,'NULL'), coalesce(total_size::text,'NULL'))
+from (
+$body
+)tt
+order by tt.total_size desc;
+EOF
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        if out=$(psql -X -v ON_ERROR_STOP=1 -P footer=off -At -d "$d" -f "$probe" 2> "$err"); then
+            printf '%s\n' "$out" | grep '^(' >> "$rows" || :
+        else
+            bad=$((bad + 1))
+            printf '  [WARN] %s: %s\n' "$d" "$(head -n 1 "$err")" >&2
+        fi
+    done <<< "$dbs"
+    if [ -s "$rows" ]; then
+        # one VALUES list holds the top N of every database: the top N of all of
+        # them is inside it. The sizes are cast explicitly: the list mixes numbers
+        # and NULL literals, which the engine would otherwise type as text.
+        {
+            echo "select dbname, schemaname, tablename,"
+            echo "pg_size_pretty(table_size) as \"table_size\","
+            echo "pg_size_pretty(indexes_size) as \"indexes_size\","
+            echo "pg_size_pretty(toast_size) as \"toast_size\","
+            echo "pg_size_pretty(toast_indexes_size) as \"toast_indexes_size\","
+            echo "pg_size_pretty(total_size) AS \"total_size\""
+            echo "from ("
+            echo "select dbname, schemaname, tablename, table_size::bigint as table_size, indexes_size::bigint as indexes_size,"
+            echo "       toast_size::bigint as toast_size, toast_indexes_size::bigint as toast_indexes_size, total_size::bigint as total_size"
+            echo "from (values"
+            paste -sd, "$rows"
+            echo ") v(dbname, schemaname, tablename, table_size, indexes_size, toast_size, toast_indexes_size, total_size)"
+            # tt.total_size qualified: an unqualified name is bound by this engine to the
+            # text column of the VALUES list inside, and the rows come back in text order
+            echo ") tt order by tt.total_size desc limit ${n};"
+        } > "$final"
+        psql -X -v ON_ERROR_STOP=1 -P footer=off -d postgres -f "$final" || bad=$((bad + 1))
+    else
+        echo "no table found in ${nd} database(s)"
+    fi
+    rm -f "$probe" "$rows" "$err" "$final"
+    trap - RETURN
+    [ "$bad" -eq 0 ] && return 0
+    echo "Error: ${bad} of ${nd} database(s) could not be read" >&2
+    return 1
+}
+
 run_tabsize(){
 while getopts ":a:d:s:t:n:" opt; do
   case $opt in
@@ -8274,23 +8343,22 @@ case "$number" in ''|0|*[!0-9]*)
 _vb_uint_ok "$number" 1 9223372036854775807 || { echo "Error: -n expects a positive integer, got '$number'" >&2; return 2; }
 _vb_uint_norm number
 
+# -a all runs the same query in every database (see _tabsize_all_databases)
+if [ -n "$all" ]; then
+    [ "$all" = "all" ] || { echo "Error: -a expects 'all', got '$all'" >&2; return 2; }
+    [ -z "${dbname:-}" ] || { echo "Error: -a all and -d <database> cannot be combined" >&2; return 2; }
+fi
+
 # 检查是否传入参数
 if [ -n "$dbname" ]; then
     # ★单引号转义 (2026-11-26 复核): 合法库名可含引号, 未转义拼进 SQL 直接语法错误
     _dbn=${dbname//\'/\'\'}
     dbcondition="AND current_database()='${_dbn}'"
 fi
-
-if [ -n "$all" ]; then
-    dbname="postgres"
-    dbcondition="AND 1=1"
-    schemacondition="AND 1=1"
-    tablecondition="AND 1=1"
-fi
 # -d is optional per help: without it (and without -a) psql -d "" would fail outright
 [ -z "$dbname" ] && dbname="postgres"
 
-echo "dbname is ${dbname}"
+[ -n "$all" ] || echo "dbname is ${dbname}"
 
 if [ -n "$schemaname" ]; then
     # ★单引号转义 (2026-11-27 复核): -s/-t 与 -d 同族, 标识符含引号时语法错误
@@ -8307,18 +8375,9 @@ if [ -n "$number" ]; then
     number=${number}
 fi
 
-local _tsq; _tsq=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.sql) || { echo "Error: cannot create temp file" >&2; return 1; }
-trap 'rm -f "$_tsq"' RETURN
-cat <<EOF > "$_tsq"
-
-select dbname, schemaname, tablename,
-pg_size_pretty(table_size) as "table_size",
-pg_size_pretty(indexes_size) as "indexes_size", 
-pg_size_pretty(toast_size) as "toast_size", 
-pg_size_pretty(toast_indexes_size) as "toast_indexes_size",
-pg_size_pretty(total_size) AS "total_size"
-from 
-(
+# the query of ONE database: its top N tables by total size, with the raw sizes
+local _tsq_body
+_tsq_body=$(cat <<EOF
 SELECT
     current_database() as "dbname",
     N.nspname as "schemaname",
@@ -8385,6 +8444,25 @@ WHERE
 ORDER BY
     total_size DESC
 limit ${number}
+EOF
+)
+if [ -n "$all" ]; then
+    _tabsize_all_databases "$number" "$_tsq_body"
+    return $?
+fi
+local _tsq; _tsq=$(mktemp /tmp/vb_tabsize.$$.XXXXXX.sql) || { echo "Error: cannot create temp file" >&2; return 1; }
+trap 'rm -f "$_tsq"' RETURN
+cat <<EOF > "$_tsq"
+
+select dbname, schemaname, tablename,
+pg_size_pretty(table_size) as "table_size",
+pg_size_pretty(indexes_size) as "indexes_size", 
+pg_size_pretty(toast_size) as "toast_size", 
+pg_size_pretty(toast_indexes_size) as "toast_indexes_size",
+pg_size_pretty(total_size) AS "total_size"
+from 
+(
+${_tsq_body}
 )tt
 order by tt.total_size desc;
 
