@@ -51394,7 +51394,10 @@ run_awr() {
         list|ls)        _awr_list "$@";;
         show)           _awr_show "$@";;
         delete)         if [ "$1" = "until" ] && [ $# -eq 2 ]; then _awr_delete_until "$2";
-                        else echo "Error: usage 'vb_tool awr delete until <time>' (e.g. '2026-08-11')" >&2; return 2; fi;;
+                        elif [ "$1" = "until" ] && [ $# -eq 3 ] && [[ "$3" == *:* ]]; then
+                            # the shell split an unquoted "YYYY-MM-DD HH:MM:SS" into two words
+                            echo "Error: quote a time that contains a space: vb_tool awr delete until '$2 $3'" >&2; return 2
+                        else echo "Error: usage 'vb_tool awr delete until <time>' (e.g. '2026-08-11' or '2026-08-11 12:00:00')" >&2; return 2; fi;;
         config)         _awr_config "$@";;
         -h|--help|help) awr_help; return 0;;
         *) echo "Error: unknown awr subcommand '$sub'" >&2; awr_help; return 2;;
