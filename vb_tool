@@ -12697,7 +12697,8 @@ run_collect_log_nodes_info() {
 EOF
 )
     # Define functions for remote shell
-    local func_defs="$(declare -f run_collect_log_osinfo run_nets run_lsds run_as run_asp_cnt_query run_asp_event_query run_asp_waitchain_query run_asp_sql_query run_mem run_xloghc run_dead_tups run_wdr_event run_wdr_summary run_wdr_topsql run_collect_log_asp run_collect_log_wdr run_collect_log_mem run_collect_log_dbinfo run_collect_log_dbfiles run_memhist safe_exec run_collect_log_deadtups run_collect_log_extension run_collect_log_version run_collect_log_stack run_collect_log_cmdn run_collect_log_param run_collect_log_xlog run_collect_log_pglog)"
+    # the roots and every function they call
+    local func_defs="$(declare -f $(_vb_func_closure run_collect_log_osinfo run_nets run_lsds run_as run_asp_cnt_query run_asp_event_query run_asp_waitchain_query run_asp_sql_query run_mem run_xloghc run_dead_tups run_wdr_event run_wdr_summary run_wdr_topsql run_collect_log_asp run_collect_log_wdr run_collect_log_mem run_collect_log_dbinfo run_collect_log_dbfiles run_memhist safe_exec run_collect_log_deadtups run_collect_log_extension run_collect_log_version run_collect_log_stack run_collect_log_cmdn run_collect_log_param run_collect_log_xlog run_collect_log_pglog))"
     # vtop frame capture: ship the whole vtop family (_vtop_* helpers auto-discovered)
     # NOTE: $() strips the trailing newline of declare -f output -> must join
     # with an explicit newline, a space would put "} next_fn ()" on one line
@@ -12753,6 +12754,32 @@ $(declare -f run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_
 }
 
 # --- Helper Utilities ---
+# _vb_func_closure <function>... -- prints those functions and every function
+# they call, directly or through another listed function (names separated by
+# spaces). A list kept by hand goes stale as soon as one of its functions
+# calls a new helper; the collection steps of collect_log then fail with
+# "command not found" (_vb_valid_ts and _vb_uint_ok were missing that way).
+# psql is left out on purpose: inside a step the real psql runs.
+_vb_func_closure() {
+    local -a todo=("$@") words
+    local all=" $* " body n names
+    names=$(declare -F | awk '{print $3}' | sort -u)
+    while [ ${#todo[@]} -gt 0 ]; do
+        body=$(declare -f "${todo[@]}") || return 1
+        todo=()
+        # every word of the body, split at anything that is not a name character
+        # (so "$(helper)" and "helper;" count as calls too)
+        for n in $(printf '%s' "$body" | LC_ALL=C tr -cs 'A-Za-z0-9_' '\n' | sort -u \
+                   | comm -12 - <(printf '%s\n' "$names")); do
+            case "$all" in *" $n "*) continue ;; esac
+            [ "$n" = psql ] && continue
+            todo+=("$n")
+            all="$all$n "
+        done
+    done
+    echo "${all# }"
+}
+
 # Robust Executor: Handles timeouts, errors, and formatting
 # Usage: safe_exec "Task Description" "Command" [Timeout, default 10s]
 safe_exec() {
@@ -12762,6 +12789,9 @@ safe_exec() {
     
     # Handle the 250KB function library issue using BASH_ENV
     local REQUIRED_FUNCS=(run_collect_log_osinfo run_nets run_lsds run_as run_asp_cnt_query run_asp_event_query run_asp_waitchain_query run_asp_sql_query run_mem run_xloghc run_dead_tups run_wdr_event run_wdr_summary run_wdr_topsql run_collect_log_asp run_collect_log_wdr run_collect_log_mem run_collect_log_dbinfo run_collect_log_dbfiles run_memhist safe_exec run_collect_log_deadtups run_collect_log_extension run_collect_log_version run_collect_log_stack run_collect_log_cmdn run_collect_log_param run_collect_log_xlog run_collect_log_pglog run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_'))
+    # ... plus every function they call
+    REQUIRED_FUNCS=($(_vb_func_closure "${REQUIRED_FUNCS[@]}")) \
+        || { echo "Error: cannot build the function library of collect_log" >&2; return 1; }
     # The library is loaded by every collection step through BASH_ENV. It lives in a
     # private directory of this process (mktemp -d, mode 700) that an EXIT trap
     # removes: under a fixed name in /tmp any other user of the machine could
