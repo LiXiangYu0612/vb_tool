@@ -7107,7 +7107,7 @@ SELECT a.snapshot_id,
        case when lag(grt.gen) over(order by a.snapshot_id) IS NOT DISTINCT FROM grt.gen then 1 end valid_gen
 FROM snapshot.snapshot a join grt on a.snapshot_id = grt.snapshot_id
   where start_ts >= '$query_begin'::timestamp and start_ts <= '$query_end'::timestamp
-  ) where el<=7200 and valid_gen=1),
+  ) where valid_gen=1),
 gens as (
   select g.snapshot_id, g.gen from (
     select d.snapshot_id, max(d.snap_stats_reset) gen
