@@ -8046,12 +8046,26 @@ run_as() {
 # The version is determined by the presence of specific columns.
 #   0 - Table does not have 'unique_sql_id' column.
 #   1 - Table has 'unique_sql_id' column.
-    local psa_flag=$(psql -d postgres -qAtXc "select coalesce(sum(case when attname='unique_sql_id' then 1 else 0 end),0) as psa_flag
+    # The probe decides which query set runs: 1 = pg_stat_activity has
+    # unique_sql_id, 0 = it does not (older build). A failed probe (instance
+    # down, timeout, anything but 0/1) used to fall through to the legacy
+    # queries silently, whose query_id column was aliased unique_sql_id.
+    local psa_flag psa_rc psa_err
+    psa_err=$(mktemp "${TMPDIR:-/tmp}/vb_as_probe.XXXXXX" 2>/dev/null) || psa_err=/dev/null
+    psa_flag=$(psql -d postgres -qAtXc "select coalesce(sum(case when attname='unique_sql_id' then 1 else 0 end),0) as psa_flag
                             from pg_attribute a,pg_class b, pg_namespace c
                             where a.attrelid=b.oid 
                             and b.relnamespace=c.oid
                             and b.relname='pg_stat_activity' 
-                            and c.nspname='pg_catalog'")
+                            and c.nspname='pg_catalog'" 2>"$psa_err")
+    psa_rc=$?
+    if [ "$psa_rc" -ne 0 ] || { [ "$psa_flag" != "0" ] && [ "$psa_flag" != "1" ]; }; then
+        echo "Error: cannot read pg_catalog.pg_stat_activity (psql exit $psa_rc, result '${psa_flag:-empty}'); is the instance reachable?" >&2
+        [ -s "$psa_err" ] && sed 's/^/  /' "$psa_err" >&2
+        [ "$psa_err" != /dev/null ] && rm -f "$psa_err"
+        return 1
+    fi
+    [ "$psa_err" != /dev/null ] && rm -f "$psa_err"
 
     if [[ "$psa_flag" = 1 ]]; then
     psql -d postgres -P footer=off <<EOF
@@ -8134,7 +8148,7 @@ psql -P footer=off -d postgres -c "with tmp as (SELECT split_part(result, ',', 1
 \echo '================================'
 SELECT concat(a.datname, ':', client_addr::text) client_info,
         concat(a.sessionid,':',decode(w.block_sessionid,null,'not wait',w.block_sessionid::text)) sid_bsid
-        ,a.query_id as unique_sql_id
+        ,a.query_id
         ,w.wait_event
 		,round(EXTRACT(EPOCH FROM (now() - xact_start))) etime
         ,state
@@ -8175,7 +8189,7 @@ select state,count(*) cnt from pg_stat_activity where client_addr is not null gr
 \echo 'top 10 running slow sql(sqlid duration>=1s)   '
 \echo '=============================================='
 
-SELECT concat(datname,':',usename) username,query_id as unique_sql_id,round(sum(EXTRACT(EPOCH FROM now() - query_start)),2) total_duration_s,count(*) run_cnt FROM  pg_stat_activity
+SELECT concat(datname,':',usename) username,query_id,round(sum(EXTRACT(EPOCH FROM now() - query_start)),2) total_duration_s,count(*) run_cnt FROM  pg_stat_activity
 WHERE EXTRACT(EPOCH FROM now() - query_start)>=1 and state='active' and datname not in ('postgres')
 group by datname,usename,query_id
 order by 3 desc,4 desc limit 10;
