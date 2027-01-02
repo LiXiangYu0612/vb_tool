@@ -50968,10 +50968,12 @@ for d in glob.glob(os.path.join(root, "snap_*")):
     except Exception: pass
     rows.append((sid, m.get("ts", "?"), m.get("hostname", "?"), m.get("db_name", "?"),
                  _dbstart_short(m.get("db_start_time", "")), _dbtime(d),
-                 m.get("db_role") or "-"))
+                 m.get("db_role") or "-", str(m.get("db_start_time", ""))))
 # per-snap DB_TIME delta vs the PREVIOUS snap (lower id): shown only when
 # both snaps share the same db_start_time (same instance uptime); restart
-# boundary or missing counter -> '-'. AAS = average active sessions =
+# boundary or missing counter -> '-'. The comparison uses the full
+# db_start_time (r[7]), not the minute shown in DB_START (r[4]): a restart
+# inside the same minute must still break the chain. AAS = average active sessions =
 # DB_TIME delta / window seconds (Oracle logic, 1 decimal), same guard.
 def _ts_ep(ts):
     try:
@@ -50985,7 +50987,7 @@ for i, r in enumerate(_asc):
     if i == 0 or r[5] is None:
         delta[r[0]] = "-"; aas[r[0]] = "-"; continue
     pr = _asc[i - 1]
-    if pr[5] is None or pr[4] != r[4] or r[5] < pr[5]:
+    if pr[5] is None or pr[7] != r[7] or r[5] < pr[5]:
         delta[r[0]] = "-"; aas[r[0]] = "-"; continue
     delta[r[0]] = _hum_us(r[5] - pr[5])
     t0, t1 = _ts_ep(pr[1]), _ts_ep(r[1])
