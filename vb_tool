@@ -12525,9 +12525,7 @@ run_collect_log_nodes_info() {
     echo "[INFO ] Processing Node: [$node]"
     
     local remote_cmd=$(cat <<EOF
-		# ★退出时自清本进程的函数库/包装脚本 (2026-11-26): 收尾禁 rm /tmp/vb_funcs_* 通配
-		#   (会删掉同机并发实例的 BASH_ENV 文件, 采集静默缺段)。只删自己 \$\$ 的文件。
-		trap 'rm -f /tmp/vb_funcs_\$\$.sh' EXIT
+		# safe_exec keeps its function library in a private directory of its own and removes it itself
 		[ -f /etc/profile ] && . /etc/profile;
         [ -f ~/.profile ] && . ~/.profile;
         [ -f ~/.bashrc ] && . ~/.bashrc;
@@ -12720,7 +12718,9 @@ $(declare -f run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_
         status=$(eval "$remote_cmd" 2>&1 | tee /dev/stderr)
     else
         status=$(printf '%s\n' "$remote_cmd" | ssh "$node" \
-            'cat > /tmp/vb_cl_$$.sh && bash /tmp/vb_cl_$$.sh; _rc=$?; rm -f /tmp/vb_cl_$$.sh; exit $_rc' 2>&1 | tee /dev/stderr)
+            # on the node the script goes into a private file (mktemp): under a fixed name in
+            # /tmp any other user of that machine could create or link the file beforehand
+            '_f=$(mktemp "${TMPDIR:-/tmp}/vb_cl.XXXXXXXX") || exit 97; cat > "$_f" && bash "$_f"; _rc=$?; rm -f "$_f"; exit $_rc' 2>&1 | tee /dev/stderr)
     fi
     
     # Retrieval
@@ -12744,8 +12744,6 @@ $(declare -f run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_
             fi
             echo "--------------------------------------------------------------"
 		else
-		   # ★只删自己 pid 的函数库文件, 禁通配(会误删并发实例的)
-		   rm -f "/tmp/vb_funcs_$$.sh"
             return 0
         fi
     else
@@ -12763,9 +12761,20 @@ safe_exec() {
     local timeout_val="${3:-10s}"
     
     # Handle the 250KB function library issue using BASH_ENV
-    local TMP_FUNC_FILE="/tmp/vb_funcs_$$.sh"
     local REQUIRED_FUNCS=(run_collect_log_osinfo run_nets run_lsds run_as run_asp_cnt_query run_asp_event_query run_asp_waitchain_query run_asp_sql_query run_mem run_xloghc run_dead_tups run_wdr_event run_wdr_summary run_wdr_topsql run_collect_log_asp run_collect_log_wdr run_collect_log_mem run_collect_log_dbinfo run_collect_log_dbfiles run_memhist safe_exec run_collect_log_deadtups run_collect_log_extension run_collect_log_version run_collect_log_stack run_collect_log_cmdn run_collect_log_param run_collect_log_xlog run_collect_log_pglog run_collect_log_vtop run_vtop $(compgen -A function | grep '^_vtop_'))
-    [ ! -f "$TMP_FUNC_FILE" ] && declare -f "${REQUIRED_FUNCS[@]}" > "$TMP_FUNC_FILE"
+    # The library is loaded by every collection step through BASH_ENV. It lives in a
+    # private directory of this process (mktemp -d, mode 700) that an EXIT trap
+    # removes: under a fixed name in /tmp any other user of the machine could
+    # create or link the file beforehand, and collect_log may run as root.
+    if [ -z "${_VB_FUNC_LIB:-}" ] || [ ! -f "$_VB_FUNC_LIB" ]; then
+        local _vb_fl_dir
+        _vb_fl_dir=$(mktemp -d "${TMPDIR:-/tmp}/vb_funcs.XXXXXXXX") \
+            || { echo "Error: cannot create a private directory for the function library" >&2; return 1; }
+        _VB_FUNC_LIB=$_vb_fl_dir/lib.sh
+        declare -f "${REQUIRED_FUNCS[@]}" > "$_VB_FUNC_LIB"
+        trap 'rm -f "$_VB_FUNC_LIB"; rmdir "${_VB_FUNC_LIB%/*}"' EXIT
+    fi
+    local TMP_FUNC_FILE="$_VB_FUNC_LIB"
 	
     # Execute and capture both stdout and stderr
     local result
