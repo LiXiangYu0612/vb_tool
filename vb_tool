@@ -4622,6 +4622,8 @@ run_osw() {
     
     local pids=()
     local temp_files=()
+    # name and exit status of every collector that did not end with 0
+    local failed_names=() failed_status=()
     
     # Prepare all temporary files
     for i in "${!dynamic_commands[@]}"; do
@@ -4642,8 +4644,17 @@ run_osw() {
     done
     
     # Wait for all commands to complete
+    # pids are in the order of dynamic_commands, so a status maps back to its name
+    local _osw_k _osw_st
+    _osw_k=0
     for pid in "${pids[@]}"; do
-        wait $pid
+        _osw_st=0
+        wait "$pid" || _osw_st=$?
+        if [ "$_osw_st" -ne 0 ]; then
+            failed_names+=("${cmd_names[$_osw_k]}")
+            failed_status+=("$_osw_st")
+        fi
+        _osw_k=$((_osw_k + 1))
     done
     
     # Collect and organize results by category
@@ -4679,7 +4690,21 @@ run_osw() {
                     local cmd_name=${cmd_names[$j]}
                     local temp_file="$temp_dir/$cmd_name.txt"
                     
-                    if [ -f "$temp_file" ] && [ -s "$temp_file" ]; then
+                    # a collector that did not exit with 0 is announced, so that its error
+                    # text is not read as measurement data
+                    _osw_st=0
+                    for ((_osw_k = 0; _osw_k < ${#failed_names[@]}; _osw_k++)); do
+                        [ "${failed_names[$_osw_k]}" == "$cmd_name" ] && _osw_st=${failed_status[$_osw_k]}
+                    done
+                    if [ "$_osw_st" -ne 0 ]; then
+                        echo "--- $cmd_name ---" >> "$output_file"
+                        echo "(WARN) this command exited with status $_osw_st; what follows is its output, not measurement data" >> "$output_file"
+                        if [ -s "$temp_file" ]; then
+                            echo "" >> "$output_file"
+                            sed 's/^/    /' "$temp_file" >> "$output_file"
+                        fi
+                        echo "" >> "$output_file"
+                    elif [ -f "$temp_file" ] && [ -s "$temp_file" ]; then
                         echo "--- $cmd_name ---" >> "$output_file"
                         echo "" >> "$output_file"
                         cat "$temp_file" >> "$output_file"
@@ -4693,9 +4718,21 @@ run_osw() {
     # Clean up temporary directory
     rm -rf "$temp_dir"
     
+    local _osw_fail_list="" _osw_nfail=${#failed_names[@]}
+    for ((_osw_k = 0; _osw_k < _osw_nfail; _osw_k++)); do
+        _osw_fail_list="$_osw_fail_list ${failed_names[$_osw_k]} (exit ${failed_status[$_osw_k]})"
+    done
+    if [ "$_osw_nfail" -gt 0 ]; then
+        echo "WARN: $_osw_nfail collector command(s) did not exit with 0:$_osw_fail_list" | tee -a "$output_file"
+    fi
+    
     # Print completion information
     echo "====================================================================="
-    echo "OSW Collection Completed"
+    if [ "$_osw_nfail" -gt 0 ]; then
+        echo "OSW Collection Completed with $_osw_nfail failed collector command(s)"
+    else
+        echo "OSW Collection Completed"
+    fi
     echo "====================================================================="
     echo "Start Time: $start_time"
     echo "End Time:   $(date +'%Y-%m-%d %H:%M:%S')"
@@ -4710,7 +4747,9 @@ run_osw() {
     echo "Output File: $output_file" >> "$output_file"
     echo "=====================================================================" >> "$output_file"
     
-    return 0
+    # collectors that failed are a data error of this command, rc 1
+    [ "$_osw_nfail" -eq 0 ] && return 0
+    return 1
 }
 
 run_recover_table() {
