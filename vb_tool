@@ -42961,13 +42961,20 @@ def proc_disk_devs(txt):
             })
         except Exception:
             pass
-    # drop partition entries (sda1, nvme0n1p1, ...) — keep whole disks only, to avoid double counting
+    # drop partition entries (sda1, nvme0n1p1, ...) -- keep whole disks only, to avoid double counting.
+    # The kernel names a partition "<disk><n>" when the disk name does not end in a
+    # digit (sda1, vda1) and "<disk>p<n>" when it does (nvme0n1p1, dm-1p1, md0p1):
+    # block/partitions/core.c, add_partition (dev_set_name "%sp%d" / "%s%d").
+    # Digits alone therefore make a partition of sda, never of dm-1: dm-10, md10
+    # and ram10 are devices of their own.
     _names = [d["name"] for d in out]
     def _is_part(name):
         for parent in _names:
             if parent != name and name.startswith(parent):
                 suf = name[len(parent):]
-                if (suf.startswith("p") and suf[1:].isdigit()) or suf.isdigit():
+                if suf.startswith("p") and suf[1:].isdigit():
+                    return True
+                if suf.isdigit() and not parent[-1:].isdigit():
                     return True
         return False
     out = [d for d in out if not _is_part(d["name"])]
