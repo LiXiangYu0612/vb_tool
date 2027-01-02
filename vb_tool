@@ -8685,6 +8685,7 @@ DECLARE
     diff_replay_count numeric;
     healthy_state varchar;
     xlog_count_limit numeric;
+    seg_size numeric;
     v_cnt integer;
     db_version varchar;
 BEGIN
@@ -8706,6 +8707,12 @@ BEGIN
     
     select (select setting+1 from pg_settings where name='wal_keep_segments') +
            (select 2*setting from pg_settings where name='checkpoint_segments') into xlog_count_limit;
+    -- a setting this version does not have leaves the limit NULL: no comparison
+    -- with it can be true, so the state says so instead of reporting healthy
+    IF xlog_count_limit IS NULL THEN
+        healthy_state = concat('                    xlog count limit unknown (wal_keep_segments or checkpoint_segments is not in pg_settings)',CHR(10),healthy_state);
+    END IF;
+    select coalesce((select setting*8*1024 from pg_settings where name='wal_segment_size'), 16*1024*1024) into seg_size;
            
     select decode(pg_is_in_recovery(), 'f', 'Primary', 'Standby'),
            decode(pg_is_in_recovery(), 'f', pg_current_xlog_location(),(select receiver_received_location from pg_stat_get_wal_receiver())) current_redo_lsn,
@@ -8737,15 +8744,15 @@ BEGIN
         select lpad(timeline_id1, 8, '0') ||
                            lpad(regexp_substr(current_redo_lsn, '[^/]+', 1, 1), 8, '0') ||
                            lpad(substr(regexp_substr(current_redo_lsn, '[^/]+', 1, 2), 1, 2), 8, '0') into max_xlog;
-        select count(*),count(*)*16*1024*1024 from pg_ls_dir('pg_xlog') where pg_ls_dir  not like '%backup%' and pg_ls_dir not like '%archive_s%' into xlog_count,total_xlog_size;
+        select count(*),count(*)*seg_size from pg_ls_dir('pg_xlog') where pg_ls_dir  not like '%backup%' and pg_ls_dir not like '%archive_s%' into xlog_count,total_xlog_size;
     
     END IF;
     
     select 1+to_number(substr(max_xlog,9,8)||substr(max_xlog,-2,2),'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')-to_number(substr(min_xlog1,9,8)||substr(min_xlog1,-2,2),'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') into keep_xlog_count;
-    select round(pg_xlog_location_diff(current_redo_lsn, checkpoint_redo_lsn)/16/1024/1024) into diff_ckpt_count;
-    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, cbmtrackedlsn)/16/1024/1024, 0)) into diff_cbm_count;
-    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, min_restart_lsn)/16/1024/1024, 0)) into diff_restart_count;
-    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, min_standby_replay_location)/16/1024/1024, 0)) into diff_replay_count;
+    select round(pg_xlog_location_diff(current_redo_lsn, checkpoint_redo_lsn)/seg_size) into diff_ckpt_count;
+    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, cbmtrackedlsn)/seg_size, 0)) into diff_cbm_count;
+    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, min_restart_lsn)/seg_size, 0)) into diff_restart_count;
+    select round(COALESCE(pg_xlog_location_diff(current_redo_lsn, min_standby_replay_location)/seg_size, 0)) into diff_replay_count;
     select COALESCE(to_number(substr(max_xlog, 9, 8) || substr(max_xlog, -2, 2), 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') -
                to_number(substr(COALESCE(replace(min_need_archive, '.ready', ''), replace(last_archive_done, '.done', '')), 9, 8) ||
                          substr(COALESCE(replace(min_need_archive, '.ready', ''), replace(last_archive_done, '.done', '')),-2, 2),
@@ -8776,7 +8783,13 @@ BEGIN
     RAISE INFO '     Oldest Xlog: %, Last Modify Time: %', min_xlog1, min_xlog_time;
     RAISE INFO ' Keep Xlog Count: %', keep_xlog_count;
     RAISE INFO 'Total Xlog Count: %', xlog_count;
-    RAISE INFO '  Keep Xlog Size: %', pg_size_pretty(keep_xlog_count*16*1024*1024::numeric);
+    IF xlog_count_limit IS NULL THEN
+        RAISE INFO 'Xlog Count Limit: unknown, wal_keep_segments / checkpoint_segments are not both in pg_settings';
+        RAISE INFO 'lag in xlogs, no threshold: checkpoint %, cbm %, restart lsn %, standby replay %, archive %', diff_ckpt_count, diff_cbm_count, diff_restart_count, diff_replay_count, diff_arch_count;
+    ELSE
+        RAISE INFO 'Xlog Count Limit: % xlogs (wal_keep_segments + 1 + 2 x checkpoint_segments)', xlog_count_limit;
+    END IF;
+    RAISE INFO '  Keep Xlog Size: %', pg_size_pretty(keep_xlog_count*seg_size::numeric);
     RAISE INFO ' Total Xlog Size: %', pg_size_pretty(total_xlog_size);
     RAISE INFO '   Health Status: %', rtrim(ltrim(COALESCE(healthy_state, 'healthy')), ',');
     RAISE INFO '                    ';
