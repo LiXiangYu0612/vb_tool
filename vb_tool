@@ -287,8 +287,12 @@ workload_help() {
     echo "  Collect workload information and generate performance report."
     echo ""
     echo "Commands:"
-    echo "  begin              Start workload collection"
-    echo "  end                End workload collection and generate report"
+    echo "  begin              Start workload collection: saves the baseline as six"
+    echo "                     vb_tool_*_bak tables in the postgres database (and"
+    echo "                     copies of /proc counters under /tmp for the window)"
+    echo "  end                End workload collection and generate report; after the"
+    echo "                     report the six baseline tables and the /tmp copies are"
+    echo "                     removed (re-run begin for another report)"
     echo ""
     echo "Options (only valid with 'end'):"
     echo "  -n <number>        Top N statements to display (default: 30)"
@@ -12255,6 +12259,17 @@ EOF
             echo "================================================================================"
             echo "                           END OF WORKLOAD REPORT"
             echo "================================================================================"
+            # The baseline is consumed by the report: drop the six tables that
+            # 'workload begin' created in the postgres database (they used to stay
+            # there for good) and the /proc copies taken at begin.
+            local _wl_drop_err
+            _wl_drop_err=$(mktemp "${TMPDIR:-/tmp}/vb_wl_drop.XXXXXX" 2>/dev/null) || _wl_drop_err=/dev/null
+            if ! psql -d postgres -q -c "DROP TABLE IF EXISTS vb_tool_time_bak, vb_tool_statement_bak, vb_tool_event_bak, vb_tool_instance_bak, vb_tool_database_bak, vb_tool_pagew_bak" 2>"$_wl_drop_err"; then
+                echo "WARN: could not drop the workload baseline tables in postgres (vb_tool_*_bak); drop them by hand" >&2
+                [ -s "$_wl_drop_err" ] && sed 's/^/  /' "$_wl_drop_err" >&2
+            fi
+            [ "$_wl_drop_err" != /dev/null ] && rm -f "$_wl_drop_err"
+            rm -f "$_bak_disk" "$_bak_cpu" "$_bak_irq" "$_bak_sirq" "$_bak_net"
             ;;
         *)
             echo "Error: Invalid parameter '$action'. Use 'begin' or 'end'." >&2
