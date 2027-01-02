@@ -33653,6 +33653,16 @@ _vtop_lv() {
     printf '%s%-*s%s%s\n' "$hl"        "$gut" ""      "$val" "${c_off:-}"
 }
 
+# uptime text for the header: '<d>d<h>h<m>m' from seconds; '-' when there is
+# no number (the HDR section of the query stream is missing). An empty value
+# printed as 0d00h00m reads as "the instance has just started".
+_vtop_up_str() {
+    case "$1" in
+        ''|*[!0-9]*) echo "-" ;;
+        *)  awk -v s="$1" 'BEGIN{printf "%dd%02dh%02dm", int(s/86400), int(s%86400/3600), int(s%3600/60)}' ;;
+    esac
+}
+
 _vtop_print_os() { # main-screen OS block; reads caller-scope vars (dynamic scoping)
     # the banner carries the section's SAMPLE TIME, not its cadence: in a
     # replayed frame (DB tail cached between -i refreshes) the VASTBASE banner
@@ -37980,7 +37990,7 @@ limit 1;
                 "$c_lbl" "$c_off" "$c_grn" "$h_ver" "$c_off"
             printf "${c_lbl}port${c_off} ${c_grn}%s${c_off}   ${c_lbl}up${c_off} %s   %s\n" \
                 "${PGPORT:-5432}" \
-                "$(awk -v s="$h_up" 'BEGIN{printf "%dd%02dh%02dm", int(s/86400), int(s%86400/3600), int(s%3600/60)}')" \
+                "$(_vtop_up_str "$h_up")" \
                 "$cores"
             _vtop_print_os
             cat "$_vtop_dbcache"
@@ -38012,7 +38022,9 @@ limit 1;
             x_cur="" x_ckr="" x_old="" x_cbm="" x_cnt="" x_sz="" x_rest="" x_arch=""
             # ★同理补 s_*/w_*/m_*/lk_*/h_*/ist_* (2026-10-11 审查: 单段 SQL 失败/超时
             #   被取消时, 这些区的 read 不执行, 旧值原样上屏当"实时")
-            h_node="" h_ver="" h_up=""
+            # node and version fall back to '-': a blank reads as a missing value of the
+            # terminal, not of the query
+            h_node="-" h_ver="-" h_up=""
             s_tot="" s_act="" s_iit="" s_idle="" s_ltx="" s_avac="" s_smp="" s_jdbc=""
             w_io="" w_lock="" w_lwlock="" w_stat="" w_cpu=""
             m_used="" m_max="" m_shmax="" m_shused="" m_dyu="" m_dym="" m_dyp="" m_shr="" m_shrp="" m_other="" m_sbuf=""
@@ -38057,7 +38069,7 @@ limit 1;
                         # the number you actually check when several instances are up.
                         printf "${c_lbl}port${c_off} ${c_grn}%s${c_off}   ${c_lbl}up${c_off} %s   %s\n" \
                             "${PGPORT:-5432}" \
-                            "$(awk -v s="$h_up" 'BEGIN{printf "%dd%02dh%02dm", int(s/86400), int(s%86400/3600), int(s%3600/60)}')" \
+                            "$(_vtop_up_str "$h_up")" \
                             "$cores"
                         _vtop_print_os
                         _vtop_sec "VASTBASE Statistics ($(date '+%T'))"
