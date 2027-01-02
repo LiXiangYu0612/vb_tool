@@ -42983,8 +42983,10 @@ def parse_db_numa_maps(txt):
 
 def proc_stat_extras(txt):
     """context switches (ctxt), total interrupts (intr first col), procs_running,
-    cumulative forks (processes)."""
-    ctxt = 0.0; intr = 0.0; runq = 0; forks = 0.0
+    cumulative forks (processes). A counter the text does not carry is None: a
+    missing or truncated /proc/stat must not read as a zero baseline (the delta
+    would then be the other side's since-boot total)."""
+    ctxt = None; intr = None; runq = None; forks = None
     for line in (txt or "").splitlines():
         f = line.split()
         if len(f) < 2:
@@ -43215,14 +43217,18 @@ def parse_softnet(txt):
     """/proc/net/softnet_stat summed over CPUs -> (processed, dropped, time_squeeze).
     Columns are hex without headers; only the first three are portable."""
     t = d = s = 0
+    rows = 0
     for ln in (txt or "").splitlines():
         f = ln.split()
         if len(f) < 3:
             continue
         try:
             t += int(f[0], 16); d += int(f[1], 16); s += int(f[2], 16)
+            rows += 1
         except ValueError:
             continue
+    if not rows:
+        return None            # no data at all (missing/empty file), not (0, 0, 0)
     return t, d, s
 
 # display names for /proc/<pid>/limits rows (kernel file spells them all
@@ -43567,12 +43573,14 @@ def netstat_err_deltas(begins, ends, dur):
     return rows
 
 def proc_vmstat(txt):
-    """Key /proc/vmstat counters: pgpgin/pgpgout/pswpin/pswpout/pgfault/pgmajfault."""
+    """Key /proc/vmstat counters: pgpgin/pgpgout/pswpin/pswpout/pgfault/pgmajfault.
+    Keys the text does not carry are left out (not zero): a missing or
+    truncated side must not read as a zero baseline."""
     keys = ("pgpgin", "pgpgout", "pswpin", "pswpout", "pgfault", "pgmajfault")
-    out = {k: 0.0 for k in keys}
+    out = {}
     for line in (txt or "").splitlines():
         f = line.split()
-        if len(f) >= 2 and f[0] in out:
+        if len(f) >= 2 and f[0] in keys:
             try:
                 out[f[0]] = to_num(f[1])
             except Exception:
@@ -43678,16 +43686,28 @@ def _tcp_window_stats(bsnmp, esnmp, dur):
             "currestab_end": e.get("CurrEstab")}
 
 
+def _osdash(v, fmt="%.1f"):
+    """An OS window value for display: None (a side of the window lacks the file
+    or the counter) is shown as '-', never as 0."""
+    return "-" if v is None else fmt % v
+
+
 def os_window_deltas(win):
     dur = to_num(win.get("meta", {}).get("duration"))
     if not dur or dur <= 0:
         dur = 1.0
 
     # ---- CPU breakdown ----
+    # A side whose file is missing, empty or cut before its first line parses as
+    # zeros: the delta would be the other side's since-boot total. Such values
+    # are None (rendered '-'), never 0.
     bcpu = proc_cpu_full(win["os"].get(("begin", "stat"), ""))
     ecpu = proc_cpu_full(win["os"].get(("end", "stat"), ""))
+    cpu_ok = bcpu["total"] > 0 and ecpu["total"] > 0
     dt = ecpu["total"] - bcpu["total"]
     def cpupct(field):
+        if not cpu_ok:
+            return None
         return ((ecpu[field] - bcpu[field]) / dt * 100.0) if dt > 0 else 0.0
 
     # ---- ctxt / intr / vmstat ----
@@ -43695,13 +43715,21 @@ def os_window_deltas(win):
     ex = proc_stat_extras(win["os"].get(("end", "stat"), ""))
     bvm = proc_vmstat(win["os"].get(("begin", "vmstat"), ""))
     evm = proc_vmstat(win["os"].get(("end", "vmstat"), ""))
+    def _extras_rate(key):
+        if bx.get(key) is None or ex.get(key) is None:
+            return None
+        return max(0.0, ex[key] - bx[key]) / dur
+    vm = {}
+    for _vk in ("pgpgin", "pgpgout", "pswpin", "pswpout", "pgfault", "pgmajfault"):
+        vm[_vk] = (max(0.0, evm[_vk] - bvm[_vk]) / dur) if (_vk in bvm and _vk in evm) else None
 
     # ---- network per-iface ----
     bn = {i["name"]: i for i in proc_net_ifaces(win["os"].get(("begin", "net_dev"), ""))}
     en = {i["name"]: i for i in proc_net_ifaces(win["os"].get(("end", "net_dev"), ""))}
+    netdev_ok = bool(bn) and bool(en)
     ifaces = []
-    net_bytes = 0.0
-    for nm in sorted(set(bn) | set(en)):
+    net_bytes = 0.0 if netdev_ok else None
+    for nm in (sorted(set(bn) | set(en)) if netdev_ok else []):
         e = en.get(nm, {}); b = bn.get(nm, {})
         d = {"name": nm}
         for k in ("rx_bytes","rx_packets","rx_errs","rx_drop",
@@ -43714,10 +43742,11 @@ def os_window_deltas(win):
     # ---- disk per-device ----
     bd = {d["name"]: d for d in proc_disk_devs(win["os"].get(("begin", "diskstats"), ""))}
     ed = {d["name"]: d for d in proc_disk_devs(win["os"].get(("end", "diskstats"), ""))}
+    diskstats_ok = bool(bd) and bool(ed)
     disks = []
     discard_seen = False
-    rd_bytes = wr_bytes = 0.0
-    for nm in sorted(set(bd) | set(ed)):
+    rd_bytes = wr_bytes = 0.0 if diskstats_ok else None
+    for nm in (sorted(set(bd) | set(ed)) if diskstats_ok else []):
         e = ed.get(nm, {}); b = bd.get(nm, {})
         # dev vanished / dm rename / counter reset mid-window -> clamp at 0
         rd_ios_d = max(0, e.get("rd_ios",0)   - b.get("rd_ios",0))
@@ -43762,8 +43791,9 @@ def os_window_deltas(win):
     # ---- softirqs delta ----
     bs = proc_softirqs(win["os"].get(("begin", "softirqs"), ""))
     es = proc_softirqs(win["os"].get(("end", "softirqs"), ""))
+    softirqs_ok = bool(bs) and bool(es)
     softirqs = {}
-    for cat in set(bs) | set(es):
+    for cat in (set(bs) | set(es) if softirqs_ok else set()):
         # per-CPU dicts -> per-CPU delta (id-joined, same hotplug-proofing
         # as the interrupt chapter); keep the full map for the renderer
         # (which-CPU distribution), sum is derived where needed
@@ -43773,6 +43803,15 @@ def os_window_deltas(win):
             d = {i: max(0, ve.get(i, 0) - vb.get(i, 0)) for i in ids}
             if any(d.values()):
                 softirqs[cat] = d
+
+    _bsn = parse_softnet(win["os"].get(("begin", "softnet_stat"), ""))
+    _esn = parse_softnet(win["os"].get(("end", "softnet_stat"), ""))
+    softnet_ok = _bsn is not None and _esn is not None
+    softnet = None
+    if softnet_ok and not (_bsn == (0, 0, 0) and _esn == (0, 0, 0)):
+        softnet = {"packets": max(0, _esn[0] - _bsn[0]),
+                   "dropped": max(0, _esn[1] - _bsn[1]),
+                   "squeezed": max(0, _esn[2] - _bsn[2])}
 
     return {
         # legacy fields (kept for summary cards)
@@ -43787,10 +43826,17 @@ def os_window_deltas(win):
                 "iowait": cpupct("iowait"), "irq": cpupct("irq"),
                 "softirq": cpupct("softirq"), "steal": cpupct("steal"),
                 "idle": cpupct("idle")},
-        "ctxt_per_sec": max(0, ex["ctxt"] - bx["ctxt"]) / dur,
-        "intr_per_sec": max(0, ex["intr"] - bx["intr"]) / dur,
-        "forks_per_sec": max(0, ex["processes"] - bx["processes"]) / dur
-            if (bx.get("processes") or ex.get("processes")) else None,
+        # False = a side of the window lacks the counter: the values built from
+        # it are None ('-' in the report) instead of the other side's since-boot totals
+        "cpu_ok": cpu_ok,
+        "netdev_ok": netdev_ok,
+        "diskstats_ok": diskstats_ok,
+        "softirqs_ok": softirqs_ok,
+        "softnet_ok": softnet_ok,
+        "ctxt_per_sec": _extras_rate("ctxt"),
+        "intr_per_sec": _extras_rate("intr"),
+        "forks_per_sec": (_extras_rate("processes")
+                          if (bx.get("processes") or ex.get("processes")) else None),
         "tcp": _tcp_window_stats(
             win["os"].get(("begin", "net_snmp"), ""),
             win["os"].get(("end", "net_snmp"), ""), dur),
@@ -43799,13 +43845,8 @@ def os_window_deltas(win):
         # no loadavg here (user 2026-10-30): r/b IS the load signal --
         # loadavg is only its EWMA smoothing, zero incremental information;
         # the loadavg snapshot file stays collected for on-site use only
-        "vm": {k: (max(0.0, evm[k] - bvm[k]) / dur) for k in bvm},
-        "softnet": (lambda bs, es: None if (bs == (0, 0, 0) and es == (0, 0, 0)) else {
-            "packets": max(0, es[0] - bs[0]),
-            "dropped": max(0, es[1] - bs[1]),
-            "squeezed": max(0, es[2] - bs[2])})(
-            parse_softnet(win["os"].get(("begin", "softnet_stat"), "")),
-            parse_softnet(win["os"].get(("end", "softnet_stat"), ""))),
+        "vm": vm,
+        "softnet": softnet,
         "disks": disks,
         "ifaces": ifaces,
         "softirqs": softirqs,
@@ -43950,11 +43991,16 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
     card("IO Time  base→cur", "%s → %s" % (fmt_us(bl_io), fmt_us(cur_io)))
     card("Commits  base→cur", "%s → %s" % (fmt_int(bl_commits), fmt_int(cur_commits)))
     card("blks_read base→cur", "%s → %s" % (fmt_int(bl_blks), fmt_int(cur_blks)))
-    card("CPU busy %% base→cur", "%.1f%% → %.1f%%" % (bos["cpu_busy_pct"], cos["cpu_busy_pct"]))
-    card("CPU iowait %% base→cur", "%.1f%% → %.1f%%" % (
-         bos["cpu"].get("iowait", 0.0), cos["cpu"].get("iowait", 0.0)),
-         "worse" if cos["cpu"].get("iowait", 0.0) - bos["cpu"].get("iowait", 0.0) > 1.0 else "")
-    card("Net bytes base→cur", "%s → %s" % (fmt_bytes(bos["net_bytes"]), fmt_bytes(cos["net_bytes"])))
+    def _p(v):
+        return "-" if v is None else "%.1f%%" % v
+    card("CPU busy %% base→cur", "%s → %s" % (_p(bos["cpu_busy_pct"]), _p(cos["cpu_busy_pct"])))
+    card("CPU iowait %% base→cur", "%s → %s" % (
+         _p(bos["cpu"].get("iowait")), _p(cos["cpu"].get("iowait"))),
+         "worse" if (cos["cpu"].get("iowait") is not None and bos["cpu"].get("iowait") is not None
+                     and cos["cpu"].get("iowait") - bos["cpu"].get("iowait") > 1.0) else "")
+    card("Net bytes base→cur", "%s → %s" % (
+         "-" if bos["net_bytes"] is None else fmt_bytes(bos["net_bytes"]),
+         "-" if cos["net_bytes"] is None else fmt_bytes(cos["net_bytes"])))
 
     # ---- Top SQL changes ----
     parts.append("<h2>Top SQL Changes (by current-window %s)</h2>" % esc(metric_label))
@@ -44046,10 +44092,12 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
     parts.append("<table><tr><th>Component</th><th class='num'>awr</th>"
                  "<th class='num'>current</th><th class='num'>Delta (pp)</th></tr>")
     def cpurow(label, field, warn_up=False):
-        bv = bos["cpu"].get(field, 0.0); cv = cos["cpu"].get(field, 0.0)
-        cls = " class='num bad'" if warn_up and (cv - bv) > 0.5 else " class='num'"
-        parts.append("<tr><td>%s</td><td class='num'>%.1f%%</td><td class='num'>%.1f%%</td>"
-                     "<td%s>%+.1f</td></tr>" % (esc(label), bv, cv, cls, cv - bv))
+        bv = bos["cpu"].get(field); cv = cos["cpu"].get(field)
+        ok = bv is not None and cv is not None
+        cls = " class='num bad'" if ok and warn_up and (cv - bv) > 0.5 else " class='num'"
+        parts.append("<tr><td>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
+                     "<td%s>%s</td></tr>" % (esc(label), _p(bv), _p(cv), cls,
+                                             "%+.1f" % (cv - bv) if ok else "-"))
     cpurow("busy (usr+nice+sys+irq+softirq+steal)", "busy")
     cpurow("  user", "user")
     cpurow("  system", "system")
@@ -44064,11 +44112,14 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
     parts.append("<table><tr><th>Metric</th><th class='num'>awr</th>"
                  "<th class='num'>current</th><th class='num'>Delta</th></tr>")
     def srow(label, bv, cv, fmt):
+        ok = bv is not None and cv is not None
         parts.append("<tr><td>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
-                     "<td class='num'>%s</td></tr>" % (esc(label), fmt(bv), fmt(cv), _sgn(fmt(cv - bv))))
-    srow("context switches/s", bos.get("ctxt_per_sec",0), cos.get("ctxt_per_sec",0), lambda x: "%.0f" % x)
-    srow("interrupts/s",      bos.get("intr_per_sec",0),  cos.get("intr_per_sec",0),  lambda x: "%.0f" % x)
-    srow("procs_running (snapshot end)", bos.get("runq_end",0), cos.get("runq_end",0), lambda x: "%d" % int(x))
+                     "<td class='num'>%s</td></tr>" % (esc(label), "-" if bv is None else fmt(bv),
+                                                       "-" if cv is None else fmt(cv),
+                                                       _sgn(fmt(cv - bv)) if ok else "-"))
+    srow("context switches/s", bos.get("ctxt_per_sec"), cos.get("ctxt_per_sec"), lambda x: "%.0f" % x)
+    srow("interrupts/s",      bos.get("intr_per_sec"),  cos.get("intr_per_sec"),  lambda x: "%.0f" % x)
+    srow("procs_running (snapshot end)", bos.get("runq_end"), cos.get("runq_end"), lambda x: "%d" % int(x))
     parts.append("</table>")
 
     # --- Disk per device (current rate; delta vs awr) ---
@@ -44078,7 +44129,10 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
     parts.append("<table><tr><th>Device</th><th class='num'>read IOPS</th>"
                  "<th class='num'>write IOPS</th><th class='num'>read</th>"
                  "<th class='num'>written</th><th class='num'>await (ms)</th></tr>")
+    _dok_b = bos.get("diskstats_ok", True); _dok_c = cos.get("diskstats_ok", True)
     def dcell(b, c, key, fmt):
+        if not (_dok_b and _dok_c):
+            return "<td class='num'>-</td>"
         bv = b.get(key, 0.0); cv = c.get(key, 0.0)
         return "<td class='num'>%s <span class='muted'>(%s)</span></td>" % (fmt(cv), _sgn(fmt(cv - bv)))
     for nm in sorted(set(bdd) | set(cdd)):
@@ -44103,6 +44157,8 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
                  "<th class='num'>rx/tx drop</th></tr>")
     bdur = bos.get("dur", 1.0); cdur = cos.get("dur", 1.0)
     def nrate(b, c, key, fmt):
+        if not (bos.get("netdev_ok", True) and cos.get("netdev_ok", True)):
+            return "-"
         br = b.get(key, 0.0) / (bdur or 1.0)
         cr = c.get(key, 0.0) / (cdur or 1.0)
         return "%s <span class='muted'>(%s)</span>" % (fmt(cr), _sgn(fmt(cr - br)))
@@ -44127,17 +44183,23 @@ def render(awr_dir, current_dir, metric, top_n, out_html):
     parts.append("<h3 class='sub'>Softirqs (window delta, summed across CPUs)</h3>")
     # values became per-CPU lists on 2026-10-30; this table stays summed --
     # sum() takes the old ints too, so both snap generations render
-    bsf = {k: sum(v.values()) for k, v in bos.get("softirqs", {}).items()}
-    csf = {k: sum(v.values()) for k, v in cos.get("softirqs", {}).items()}
-    cats = sorted(set(bsf) | set(csf), key=lambda k: abs(csf.get(k, 0.0)), reverse=True)
+    _sok_b = bos.get("softirqs_ok", True); _sok_c = cos.get("softirqs_ok", True)
+    bsf = {k: sum(v.values()) for k, v in bos.get("softirqs", {}).items()} if _sok_b else None
+    csf = {k: sum(v.values()) for k, v in cos.get("softirqs", {}).items()} if _sok_c else None
+    cats = sorted(set(bsf or {}) | set(csf or {}),
+                  key=lambda k: abs((csf or {}).get(k, 0.0)), reverse=True)
     parts.append("<table><tr><th>Category</th><th class='num'>awr</th>"
                  "<th class='num'>current</th><th class='num'>Delta</th></tr>")
     if not cats:
         parts.append("<tr><td colspan='4' class='muted'>no softirqs data</td></tr>")
     for cat in cats:
-        bv = bsf.get(cat, 0.0); cv = csf.get(cat, 0.0)
+        bv = None if bsf is None else bsf.get(cat, 0.0)
+        cv = None if csf is None else csf.get(cat, 0.0)
         parts.append("<tr><td>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
-                     "<td class='num'>%s</td></tr>" % (esc(cat), fmt_int(bv), fmt_int(cv), _sgn(fmt_int(cv - bv))))
+                     "<td class='num'>%s</td></tr>" % (
+                         esc(cat), "-" if bv is None else fmt_int(bv),
+                         "-" if cv is None else fmt_int(cv),
+                         _sgn(fmt_int(cv - bv)) if (bv is not None and cv is not None) else "-"))
     parts.append("</table>")
 
     # ---- Instance time model diff ----
@@ -44249,10 +44311,10 @@ def render_single(window_dir, metric, top_n, out_html):
     card("IO Time", fmt_us(io))
     card("Commits", fmt_int(commits))
     card("blks_read", fmt_int(blks))
-    card("CPU busy %", "%.1f%%" % osd["cpu_busy_pct"])
-    card("CPU iowait %", "%.1f%%" % osd["cpu"].get("iowait", 0.0),
-         "worse" if osd["cpu"].get("iowait", 0.0) > 5.0 else "")
-    card("Net bytes", fmt_bytes(osd["net_bytes"]))
+    card("CPU busy %", "-" if osd["cpu_busy_pct"] is None else "%.1f%%" % osd["cpu_busy_pct"])
+    card("CPU iowait %", "-" if osd["cpu"].get("iowait") is None else "%.1f%%" % osd["cpu"]["iowait"],
+         "worse" if (osd["cpu"].get("iowait") is not None and osd["cpu"]["iowait"] > 5.0) else "")
+    card("Net bytes", "-" if osd["net_bytes"] is None else fmt_bytes(osd["net_bytes"]))
 
     # ---- Top SQL ----
     parts.append("<h2>Top SQL (by %s, window delta)</h2>" % esc(metric_label))
@@ -44309,8 +44371,8 @@ def render_single(window_dir, metric, top_n, out_html):
     parts.append("<h3 class='sub'>CPU utilization</h3>")
     parts.append("<table><tr><th>Component</th><th class='num'>window avg</th></tr>")
     def cpurow(label, field):
-        parts.append("<tr><td>%s</td><td class='num'>%.1f%%</td></tr>"
-                     % (esc(label), osd["cpu"].get(field, 0.0)))
+        parts.append("<tr><td>%s</td><td class='num'>%s</td></tr>"
+                     % (esc(label), _osdash(osd["cpu"].get(field), "%.1f%%")))
     cpurow("busy (usr+nice+sys+irq+softirq+steal)", "busy")
     cpurow("  user", "user")
     cpurow("  system", "system")
@@ -44322,10 +44384,10 @@ def render_single(window_dir, metric, top_n, out_html):
 
     parts.append("<h3 class='sub'>System rates (per second)</h3>")
     parts.append("<table><tr><th>Metric</th><th class='num'>value</th></tr>")
-    parts.append("<tr><td>context switches/s</td><td class='num'>%.0f</td></tr>" % osd.get("ctxt_per_sec", 0))
-    parts.append("<tr><td>interrupts/s</td><td class='num'>%.0f</td></tr>" % osd.get("intr_per_sec", 0))
-    parts.append("<tr><td>procs_running (snapshot end)</td><td class='num'>%d</td></tr>"
-                 % int(osd.get("runq_end", 0)))
+    parts.append("<tr><td>context switches/s</td><td class='num'>%s</td></tr>" % _osdash(osd.get("ctxt_per_sec"), "%.0f"))
+    parts.append("<tr><td>interrupts/s</td><td class='num'>%s</td></tr>" % _osdash(osd.get("intr_per_sec"), "%.0f"))
+    parts.append("<tr><td>procs_running (snapshot end)</td><td class='num'>%s</td></tr>"
+                 % _osdash(osd.get("runq_end"), "%d"))
     parts.append("</table>")
 
     parts.append("<h3 class='sub'>Disk I/O per device (window rate)</h3>")
@@ -44334,7 +44396,9 @@ def render_single(window_dir, metric, top_n, out_html):
                  "<th class='num'>written</th><th class='num'>await (ms)</th></tr>")
     disks = osd.get("disks", [])
     if not disks:
-        parts.append("<tr><td colspan='6' class='muted'>no active disk devices</td></tr>")
+        parts.append("<tr><td colspan='6' class='muted'>%s</td></tr>"
+                     % ("no active disk devices" if osd.get("diskstats_ok", True)
+                        else "a snapshot lacks /proc/diskstats"))
     for d in disks:
         parts.append("<tr><td>%s</td><td class='num'>%.1f</td><td class='num'>%.1f</td>"
                      "<td class='num'>%s</td><td class='num'>%s</td><td class='num'>%.2f</td></tr>" % (
@@ -44353,7 +44417,9 @@ def render_single(window_dir, metric, top_n, out_html):
                  "<th class='num'>rx/tx drop (Delta)</th></tr>")
     ifaces = osd.get("ifaces", [])
     if not ifaces:
-        parts.append("<tr><td colspan='7' class='muted'>no network interfaces</td></tr>")
+        parts.append("<tr><td colspan='7' class='muted'>%s</td></tr>"
+                     % ("no network interfaces" if osd.get("netdev_ok", True)
+                        else "a snapshot lacks /proc/net/dev"))
     def nrate(it, key):
         return it.get(key, 0.0) / dur
     for it in ifaces:
@@ -44373,7 +44439,9 @@ def render_single(window_dir, metric, top_n, out_html):
     cats = sorted(sf.keys(), key=lambda k: abs(sf[k]), reverse=True)
     parts.append("<table><tr><th>Category</th><th class='num'>count</th></tr>")
     if not cats:
-        parts.append("<tr><td colspan='2' class='muted'>no softirqs data</td></tr>")
+        parts.append("<tr><td colspan='2' class='muted'>%s</td></tr>"
+                     % ("no softirqs data" if osd.get("softirqs_ok", True)
+                        else "a snapshot lacks /proc/softirqs"))
     for cat in cats:
         parts.append("<tr><td>%s</td><td class='num'>%s</td></tr>" % (esc(cat), _sgn(fmt_int(sf[cat]))))
     parts.append("</table>")
@@ -44651,13 +44719,16 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append('<tr><td>Platform</td><td class="n">%s</td></tr>' % esc(osd["platform"]))
         parts.append('</table>')
     sub("CPU utilization")
+    if not osd.get("cpu_ok", True):
+        note("a snapshot lacks the aggregate cpu line of /proc/stat -- CPU utilization is shown "
+             "as '-' (a since-boot total would masquerade as a window delta)")
     # horizontal layout: components as columns, one value row (busy bold >50%, red+bold >80%)
     _cf = ("busy", "user", "nice", "system", "iowait", "irq", "softirq", "steal", "idle")
     parts.append('<table class="t"><tr>' +
                  ''.join('<th class="n">%s</th>' % _CPU_DISP[f] for f in _cf) + '</tr>')
     parts.append('<tr>' + ''.join(
-        '<td class="n%s">%.1f</td>' % (busy_cell_cls(osd["cpu"].get(f, 0.0)) if f == "busy" else '',
-                                       osd["cpu"].get(f, 0.0)) for f in _cf) + '</tr>')
+        '<td class="n%s">%s</td>' % (busy_cell_cls(v) if (f == "busy" and v is not None) else '',
+                                     _osdash(v)) for f, v in ((f, osd["cpu"].get(f)) for f in _cf)) + '</tr>')
     parts.append('</table>')
     if os_smp is not None:
         parts.append(osmin_cpu_table(os_smp, m.get("begin_ts", "")))
@@ -44729,8 +44800,8 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append(''.join(h2))
     sub("System Activity")
     _th = ['<th class="n">Context Switches per Sec</th>', '<th class="n">Interrupts per Sec</th>']
-    _td = ['<td class="n">%.0f</td>' % osd.get("ctxt_per_sec", 0),
-           '<td class="n">%.0f</td>' % osd.get("intr_per_sec", 0)]
+    _td = ['<td class="n">%s</td>' % _osdash(osd.get("ctxt_per_sec"), "%.0f"),
+           '<td class="n">%s</td>' % _osdash(osd.get("intr_per_sec"), "%.0f")]
     if osd.get("forks_per_sec") is not None:
         _th.append('<th class="n">Forks per Sec</th>')
         _td.append('<td class="n">%.1f</td>' % osd["forks_per_sec"])
@@ -45602,19 +45673,23 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     sub("OS Memory Usage")
     _bm = parse_meminfo(win["os"].get(("begin", "meminfo"), ""))
     _em = parse_meminfo(win["os"].get(("end", "meminfo"), ""))
-    parts.append('<table class="t"><tr><th>Metric</th><th class="n">Begin MB</th>'
-                 '<th class="n">End MB</th><th class="n">Delta MB</th></tr>')
-    for _lbl in ("MemTotal","MemFree","MemAvailable","Buffers","Cached",
-                 "Active","Active(file)","Active(anon)",
-                 "Inactive","Inactive(file)","Inactive(anon)",
-                 "Slab","SReclaimable","SUnreclaim","Shmem","Dirty","Writeback",
-                 "PageTables","Mapped","KernelStack","AnonPages","Unevictable",
-                 "AnonHugePages","Committed_AS","VmallocUsed","SwapTotal","SwapFree"):
-        _bv = _bm.get(_lbl, 0) // 1024
-        _ev = _em.get(_lbl, 0) // 1024
-        parts.append('<tr><td>%s</td><td class="n">%d</td><td class="n">%d</td><td class="n">%+d</td></tr>'
-                     % (esc(_lbl), _bv, _ev, _ev - _bv))
-    parts.append('</table>')
+    if not _bm or not _em:
+        note("a snapshot lacks /proc/meminfo -- OS Memory Usage skipped (a missing side would "
+             "read as 0 and its Delta as the end value)")
+    else:
+        parts.append('<table class="t"><tr><th>Metric</th><th class="n">Begin MB</th>'
+                     '<th class="n">End MB</th><th class="n">Delta MB</th></tr>')
+        for _lbl in ("MemTotal","MemFree","MemAvailable","Buffers","Cached",
+                     "Active","Active(file)","Active(anon)",
+                     "Inactive","Inactive(file)","Inactive(anon)",
+                     "Slab","SReclaimable","SUnreclaim","Shmem","Dirty","Writeback",
+                     "PageTables","Mapped","KernelStack","AnonPages","Unevictable",
+                     "AnonHugePages","Committed_AS","VmallocUsed","SwapTotal","SwapFree"):
+            _bv = _bm.get(_lbl, 0) // 1024
+            _ev = _em.get(_lbl, 0) // 1024
+            parts.append('<tr><td>%s</td><td class="n">%d</td><td class="n">%d</td><td class="n">%+d</td></tr>'
+                         % (esc(_lbl), _bv, _ev, _ev - _bv))
+        parts.append('</table>')
 
 
     # ================= Memory Fragmentation (buddyinfo) =================
@@ -45639,7 +45714,7 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         return _z
     _bz, _ez = _bud_zones("begin"), _bud_zones("end")
     sub("Memory Fragmentation")
-    if _bz or _ez:
+    if _bz and _ez:
         _zones = sorted(set(_bz) | set(_ez))
         _ords = sorted({o for d in list(_bz.values()) + list(_ez.values()) for o in d})
         # buddyinfo counts BLOCKS; every number below is converted to PAGES
@@ -45714,6 +45789,9 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
              "in a 2MB+ chunk, 100% means no 2MB block can be formed there "
              "without compaction. '2MB blocks' counts order 9 blocks obtainable "
              "by splitting bigger ones (one order 10 block = two order 9).")
+    elif _bz or _ez:
+        note("a snapshot lacks /proc/buddyinfo -- Memory Fragmentation skipped (a missing side "
+             "would read as an empty zone, its Delta as a since-boot total)")
 
     sub("Memory / Paging")
     parts.append('<table class="t"><tr><th>Metric</th><th class="n">Total</th>'
@@ -45721,11 +45799,17 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     vm = osd.get("vm", {})
     dur_os = osd.get("dur", 1.0) or 1.0
     def vmrow(label, key):
-        _v = vm.get(key, 0.0)
+        _v = vm.get(key)
         _hi = VM_HI.get(key)
+        if _v is None:
+            parts.append('<tr><td>%s</td><td class="n">-</td><td class="n">-</td></tr>' % esc(label))
+            return
         parts.append('<tr><td>%s</td><td class="n">%s</td><td class="n%s">%s</td></tr>'
                      % (esc(label), fmt_num(_v * dur_os),
                         thr_cell_cls(_v, *_hi) if _hi else "", fmt_rate(_v)))
+    if any(vm.get(_k) is None for _k in ("pgpgin", "pgpgout", "pswpin", "pswpout", "pgfault", "pgmajfault")):
+        note("a snapshot lacks these /proc/vmstat counters -- shown as '-' (a missing side would "
+             "read as a zero baseline, its delta as a since-boot total)")
     # pgpgin / pgpgout are kilobytes in /proc/vmstat (the kernel divides the
     # sector counts by 2 there); the swap and fault counters are plain counts
     vmrow("Page In (pgpgin, KB)", "pgpgin")
@@ -45754,7 +45838,9 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     ddur = osd.get("dur", 1.0) or 1.0
     if not disks:
         _ncols = 1 + (7 if _dmeta else 0) + 4 + (3 if osd.get("discard_supported") else 0) + 4
-        parts.append('<tr><td colspan="%d" class="note">no active disk devices</td></tr>' % _ncols)
+        _nowhy = ("no active disk devices" if osd.get("diskstats_ok", True) else
+                  "a snapshot lacks /proc/diskstats -- no disk deltas (a missing side would read as a zero baseline)")
+        parts.append('<tr><td colspan="%d" class="note">%s</td></tr>' % (_ncols, _nowhy))
     for d in disks:
         _rav = d.get("r_await_ms", 0.0) if d.get("read_iops", 0) > 0 else None
         _wav = d.get("w_await_ms", 0.0) if d.get("write_iops", 0) > 0 else None
@@ -45843,8 +45929,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         note("\n".join(_nl))
     parts.append('<table class="t"><tr>' + _nh)
     if not ifaces:
-        parts.append('<tr><td colspan="%d" class="note">no network interfaces</td></tr>'
-                     % (7 + (1 if _md else 0) + (7 if _nmeta else 0)))
+        _nowhy = ("no network interfaces" if osd.get("netdev_ok", True) else
+                  "a snapshot lacks /proc/net/dev -- no interface deltas (a missing side would read as a zero baseline)")
+        parts.append('<tr><td colspan="%d" class="note">%s</td></tr>'
+                     % (7 + (1 if _md else 0) + (7 if _nmeta else 0), _nowhy))
     for it in ifaces:
         row = '<tr><td>%s</td><td class="n">%.0f</td><td class="n">%.0f</td><td class="n">%.1f</td><td class="n">%.1f</td><td class="n">%.0f / %.0f</td><td class="n">%.0f / %.0f</td>' % (
                          esc(it["name"]), nrate(it, "rx_bytes"), nrate(it, "tx_bytes"),
@@ -46023,6 +46111,10 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append(_phdr + _peer_rows(sorted(_rttconns, key=lambda c: -c["rtt_ms"])[:10]) + '</table>')
 
     _sn = osd.get("softnet")
+    if _sn is None and not osd.get("softnet_ok", True):
+        sub("Softnet")
+        note("a snapshot lacks /proc/net/softnet_stat -- Softnet table skipped (a missing side "
+             "would read as a zero baseline)")
     if _sn is not None:
         sub("Softnet")
         note("dropped = RX packets discarded because the backlog was full (raise "
@@ -47282,19 +47374,22 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
             parts.append('<tr><td>Platform</td><td class="n">%s</td></tr>' % esc(_plat))
         parts.append('</table>')
     sub("CPU utilization")
+    if not (osd1.get("cpu_ok", True) and osd2.get("cpu_ok", True)):
+        note("a snapshot lacks the aggregate cpu line of /proc/stat -- CPU utilization is shown "
+             "as '-' (a since-boot total would masquerade as a window delta)")
     # horizontal layout: components as columns, P1 / P2 / delta as rows
     _cf = ("busy", "user", "nice", "system", "iowait", "irq", "softirq", "steal", "idle")
     parts.append('<table class="t"><tr><th></th>' +
                  ''.join('<th class="n">%s</th>' % _CPU_DISP[f] for f in _cf) + '</tr>')
     for _rl, _src in (("P1 %", osd1), ("P2 %", osd2)):
         parts.append('<tr><td class="k">%s</td>' % _rl + ''.join(
-            '<td class="n%s">%.1f</td>' % (busy_cell_cls(_src["cpu"].get(f, 0.0)) if f == "busy" else '',
-                                           _src["cpu"].get(f, 0.0)) for f in _cf) + '</tr>')
+            '<td class="n%s">%s</td>' % (busy_cell_cls(v) if (f == "busy" and v is not None) else '',
+                                         _osdash(v)) for f, v in ((f, _src["cpu"].get(f)) for f in _cf)) + '</tr>')
     parts.append('<tr><td class="k">Delta (pp)</td>' + ''.join(
-        '<td class="n%s">%+.1f</td>' % (
-            ' bad' if (f == "iowait" and
-                       osd2["cpu"].get(f, 0.0) - osd1["cpu"].get(f, 0.0) > 0.5) else '',
-            osd2["cpu"].get(f, 0.0) - osd1["cpu"].get(f, 0.0)) for f in _cf) + '</tr>')
+        '<td class="n%s">%s</td>' % (
+            ' bad' if (f == "iowait" and a is not None and b is not None and b - a > 0.5) else '',
+            "-" if (a is None or b is None) else "%+.1f" % (b - a))
+        for f, a, b in ((f, osd1["cpu"].get(f), osd2["cpu"].get(f)) for f in _cf)) + '</tr>')
     parts.append('</table>')
     _ntop = (parse_numa(win2["os"].get(("end", "numa"), "")
                         or win2["os"].get(("begin", "numa"), ""))
@@ -47353,8 +47448,8 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     _hdr = '<th class="n">Context Switches</th><th class="n">Interrupts</th>'
     if _has_f: _hdr += '<th class="n">Forks</th>'
     if _has_t: _hdr += '<th class="n">TCP Opens</th><th class="n">TCP Retrans</th>'
-    _c1 = [(osd1.get("ctxt_per_sec", 0) or 0), (osd1.get("intr_per_sec", 0) or 0)]
-    _c2 = [(osd2.get("ctxt_per_sec", 0) or 0), (osd2.get("intr_per_sec", 0) or 0)]
+    _c1 = [osd1.get("ctxt_per_sec"), osd1.get("intr_per_sec")]
+    _c2 = [osd2.get("ctxt_per_sec"), osd2.get("intr_per_sec")]
     if _has_f:
         _c1.append(osd1.get("forks_per_sec"))
         _c2.append(osd2.get("forks_per_sec"))
@@ -47396,16 +47491,23 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     for lbl, key in [("page in (pgpgin, KB)", "pgpgin"), ("page out (pgpgout, KB)", "pgpgout"),
                      ("swap in (pswpin, pages)", "pswpin"), ("swap out (pswpout, pages)", "pswpout"),
                      ("minor fault (pgfault)", "pgfault"), ("major fault (pgmajfault)", "pgmajfault")]:
-        v1 = vm1.get(key, 0.0); v2 = vm2.get(key, 0.0)
+        v1 = vm1.get(key); v2 = vm2.get(key)
         _hi = VM_HI.get(key)
-        parts.append('<tr><td>%s</td><td class="n%s">%s</td><td class="n%s">%s</td>'
-                     '<td class="n">%s</td></tr>' % (esc(lbl),
-                        thr_cell_cls(v1, *_hi) if _hi else "", fmt_rate(v1),
-                        thr_cell_cls(v2, *_hi) if _hi else "", fmt_rate(v2), fmt_rate(v2 - v1)))
+        def _vc(v):
+            if v is None:
+                return '<td class="n">-</td>'
+            return '<td class="n%s">%s</td>' % (thr_cell_cls(v, *_hi) if _hi else "", fmt_rate(v))
+        parts.append('<tr><td>%s</td>%s%s<td class="n">%s</td></tr>' % (
+            esc(lbl), _vc(v1), _vc(v2),
+            fmt_rate(v2 - v1) if (v1 is not None and v2 is not None) else "-"))
     parts.append('</table>')
     sub("Disk I/O per device")
     _d1 = {d["name"]: d for d in osd1.get("disks", [])}
     _d2 = {d["name"]: d for d in osd2.get("disks", [])}
+    _dok1 = osd1.get("diskstats_ok", True); _dok2 = osd2.get("diskstats_ok", True)
+    if not (_dok1 and _dok2):
+        note("a snapshot lacks /proc/diskstats -- its period is shown as '-' (a missing side "
+             "would read as a zero baseline)")
     _dmeta = osd2.get("disk_meta") or osd1.get("disk_meta") or {}
     _dsup = bool(osd1.get("discard_supported") or osd2.get("discard_supported"))
     _dh = '<th>Device</th>'
@@ -47426,30 +47528,42 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
         _ncols = 1 + (7 if _dmeta else 0) + 8 + (4 if _dsup else 0) + 2
         parts.append('<tr><td colspan="%d" class="note">no active disk devices</td></tr>' % _ncols)
     ddur1 = osd1.get("dur", 1.0) or 1.0; ddur2 = osd2.get("dur", 1.0) or 1.0
+    def _dcell(ok, d, key, fmt):
+        return "-" if not ok else fmt(d.get(key, 0))
     for name in _dnames:
         a = _d1.get(name, {}); b = _d2.get(name, {})
         row = '<tr><td>%s</td>' % esc(name)
         if _dmeta:
             row += ''.join('<td class="n">%s</td>' % esc(c) for c in disk_meta_cells(name, _dmeta))
-        row += ('<td class="n">%.1f</td><td class="n">%.1f</td><td class="n">%.1f</td><td class="n">%.1f</td>'
+        row += ('<td class="n">%s</td><td class="n">%s</td><td class="n">%s</td><td class="n">%s</td>'
                 '<td class="n">%s</td><td class="n">%s</td><td class="n">%s</td><td class="n">%s</td>' % (
-                    a.get("read_iops", 0), b.get("read_iops", 0),
-                    a.get("write_iops", 0), b.get("write_iops", 0),
-                    fmt_bytes(a.get("read_bytes", 0) / ddur1), fmt_bytes(b.get("read_bytes", 0) / ddur2),
-                    fmt_bytes(a.get("write_bytes", 0) / ddur1), fmt_bytes(b.get("write_bytes", 0) / ddur2)))
+                    _dcell(_dok1, a, "read_iops", lambda x: "%.1f" % x),
+                    _dcell(_dok2, b, "read_iops", lambda x: "%.1f" % x),
+                    _dcell(_dok1, a, "write_iops", lambda x: "%.1f" % x),
+                    _dcell(_dok2, b, "write_iops", lambda x: "%.1f" % x),
+                    _dcell(_dok1, a, "read_bytes", lambda x: fmt_bytes(x / ddur1)),
+                    _dcell(_dok2, b, "read_bytes", lambda x: fmt_bytes(x / ddur2)),
+                    _dcell(_dok1, a, "write_bytes", lambda x: fmt_bytes(x / ddur1)),
+                    _dcell(_dok2, b, "write_bytes", lambda x: fmt_bytes(x / ddur2))))
         if _dsup:
-            row += ('<td class="n">%.1f</td><td class="n">%.1f</td><td class="n">%.1f</td><td class="n">%.1f</td>'
-                    % (a.get("discard_iops") or 0.0, b.get("discard_iops") or 0.0,
-                       a.get("flush_iops") or 0.0, b.get("flush_iops") or 0.0))
+            row += ('<td class="n">%s</td><td class="n">%s</td><td class="n">%s</td><td class="n">%s</td>'
+                    % ("-" if not _dok1 else "%.1f" % (a.get("discard_iops") or 0.0),
+                       "-" if not _dok2 else "%.1f" % (b.get("discard_iops") or 0.0),
+                       "-" if not _dok1 else "%.1f" % (a.get("flush_iops") or 0.0),
+                       "-" if not _dok2 else "%.1f" % (b.get("flush_iops") or 0.0)))
         _ua, _ub = a.get("util_pct"), b.get("util_pct")
         row += '<td class="n">%s</td><td class="n">%s</td></tr>' % (
-            ("%.1f%%" % _ua) if _ua is not None else "-",
-            ("%.1f%%" % _ub) if _ub is not None else "-")
+            ("%.1f%%" % _ua) if (_ua is not None and _dok1) else "-",
+            ("%.1f%%" % _ub) if (_ub is not None and _dok2) else "-")
         parts.append(row)
     parts.append('</table>')
     sub("Network per interface")
     _i1 = {it["name"]: it for it in osd1.get("ifaces", [])}
     _i2 = {it["name"]: it for it in osd2.get("ifaces", [])}
+    _iok1 = osd1.get("netdev_ok", True); _iok2 = osd2.get("netdev_ok", True)
+    if not (_iok1 and _iok2):
+        note("a snapshot lacks /proc/net/dev -- its period is shown as '-' (a missing side "
+             "would read as a zero baseline)")
     _nmeta = osd2.get("net_meta") or osd1.get("net_meta") or {}
     _nh = '<th>Interface</th><th class="n">P1 RX B</th><th class="n">P2 RX B</th><th class="n">P1 TX B</th><th class="n">P2 TX B</th><th class="n">P1 errs</th><th class="n">P2 errs</th>'
     if _nmeta:
@@ -47462,10 +47576,13 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     du1 = osd1.get("dur", 1.0) or 1.0; du2 = osd2.get("dur", 1.0) or 1.0
     for name in _inames:
         a = _i1.get(name, {}); b = _i2.get(name, {})
-        row = '<tr><td>%s</td><td class="n">%.0f</td><td class="n">%.0f</td><td class="n">%.0f</td><td class="n">%.0f</td><td class="n">%.0f</td><td class="n">%.0f</td>' % (
-                         esc(name), a.get("rx_bytes", 0) / du1, b.get("rx_bytes", 0) / du2,
-                         a.get("tx_bytes", 0) / du1, b.get("tx_bytes", 0) / du2,
-                         a.get("rx_errs", 0) + a.get("tx_errs", 0), b.get("rx_errs", 0) + b.get("tx_errs", 0))
+        row = '<tr><td>%s</td>' % esc(name) + ''.join('<td class="n">%s</td>' % c for c in (
+            "-" if not _iok1 else "%.0f" % (a.get("rx_bytes", 0) / du1),
+            "-" if not _iok2 else "%.0f" % (b.get("rx_bytes", 0) / du2),
+            "-" if not _iok1 else "%.0f" % (a.get("tx_bytes", 0) / du1),
+            "-" if not _iok2 else "%.0f" % (b.get("tx_bytes", 0) / du2),
+            "-" if not _iok1 else "%.0f" % (a.get("rx_errs", 0) + a.get("tx_errs", 0)),
+            "-" if not _iok2 else "%.0f" % (b.get("rx_errs", 0) + b.get("tx_errs", 0))))
         if _nmeta:
             row += ''.join('<td class="n">%s</td>' % esc(c) for c in net_meta_cells(name, _nmeta))
         row += '</tr>'
@@ -47473,21 +47590,26 @@ table.params td.wrap { white-space: normal; overflow: visible; text-overflow: cl
     parts.append('</table>')
 
     _s1, _s2 = osd1.get("softnet"), osd2.get("softnet")
-    if _s1 is not None or _s2 is not None:
+    _sok1 = osd1.get("softnet_ok", True); _sok2 = osd2.get("softnet_ok", True)
+    if _s1 is not None or _s2 is not None or not _sok1 or not _sok2:
         sub("Softnet")
+        if not (_sok1 and _sok2):
+            note("a snapshot lacks /proc/net/softnet_stat -- its period is shown as '-' (a missing "
+                 "side would read as a zero baseline)")
         parts.append('<table class="t"><tr><th>Metric</th><th class="n">P1</th>'
                      '<th class="n">P2</th><th class="n">Delta</th></tr>')
+        def _sc(v, b, r):
+            if v is None:
+                return '<td class="n">-</td>'
+            return '<td class="n%s">%s</td>' % (thr_cell_cls(v, b, r) if b is not None else "", fmt_num(v))
         for _lbl, _key, _b, _r in (("packets processed", "packets", None, None),
                                    ("dropped", "dropped", 0, 100),
                                    ("time_squeeze", "squeezed", 0, 1000)):
-            _v1 = (_s1 or {}).get(_key, 0) / (du1 or 1.0)
-            _v2 = (_s2 or {}).get(_key, 0) / (du2 or 1.0)
-            parts.append('<tr><td>%s</td><td class="n%s">%s</td><td class="n%s">%s</td>'
-                         '<td class="n">%s</td></tr>'
-                         % (esc(_lbl),
-                            thr_cell_cls(_v1, _b, _r) if _b is not None else "", fmt_num(_v1),
-                            thr_cell_cls(_v2, _b, _r) if _b is not None else "", fmt_num(_v2),
-                            fmt_num(_v2 - _v1)))
+            _v1 = None if _s1 is None else _s1.get(_key, 0) / (du1 or 1.0)
+            _v2 = None if _s2 is None else _s2.get(_key, 0) / (du2 or 1.0)
+            parts.append('<tr><td>%s</td>%s%s<td class="n">%s</td></tr>'
+                         % (esc(_lbl), _sc(_v1, _b, _r), _sc(_v2, _b, _r),
+                            fmt_num(_v2 - _v1) if (_v1 is not None and _v2 is not None) else "-"))
         parts.append('</table>')
 
     if osd1.get("netstat_ok") or osd2.get("netstat_ok"):
